@@ -43,3 +43,14 @@ Windows 养成版基于 ShowFish 6f34f71。运行 `build-host\CyberFish.exe`，�
 安装 Python 3、MinGW GCC。在项目根目录运行 `powershell -ExecutionPolicy Bypass -File tools\cyber.ps1`。脚本生成模型、编译 Windows 模拟器，运行界面、养成、渲染和游动测试。可通过 -Python 和 -Compiler 指定路径。原展示程序与 ESP32 固件见 [ShowFish 说明](SHOWFISH.md)，固件未包含 Windows 养成功能。
 
 商店中左右滑动或使用箭头浏览全部品种。拥有的品种显示彩色模型，包括开局赠送、购买、孵化和已收纳的宠物。未拥有的品种显示动态剪影。
+
+## 长时间游动测试
+
+构建后可在项目根目录运行以下 PowerShell 命令。参数依次为实测秒数、随机种子、品种编号。编号 -1 表示 13 种混养，0 到 12 表示同种满缸。测试只在内存中运行，不会读写游戏存档。
+
+```powershell
+gcc -O2 -std=c11 -Wall -Wextra -Werror -Imain main/aquarium.c main/render/renderer.c build-host/models.c tests/soak.c -o build-host/soak.exe
+.\build-host\soak.exe 60 4721 -1
+```
+
+每步推进 16 毫秒并移动相机，检查鱼缸边界、俯仰和深度。耗时包含鱼缸模拟及软件渲染，不含窗口合成和显示。late 统计耗时超过 16 毫秒的步数。

@@ -106,6 +106,27 @@ static void check_pairing(HWND w,void *pixels) {
     show(TANK);
     puts("PASS: breeding cards, wheel and drag scrolling, rejection, fee, hatch and return");
 }
+static void check_cadence(void) {
+    Game original=g;
+    Food initial=food;
+    int old=tank_remainder;
+    tank_remainder=0;
+    for (int i=0;i<3750;i++) step_tank(16,(MotionInput){0});
+    Aquarium reference=g.tank;
+    g=original;
+    food=initial;
+    for (int i=0;i<600;i++) {
+        step_tank(0,(MotionInput){0});
+        step_tank(13,(MotionInput){0});
+        step_tank(36,(MotionInput){0});
+        step_tank(51,(MotionInput){0});
+    }
+    assert(!tank_remainder && !memcmp(&reference,&g.tank,sizeof reference));
+    g=original;
+    food=initial;
+    tank_remainder=old;
+    puts("PASS: 60 seconds of tank motion identical under uniform and bursty paint timing");
+}
 static void check_upgrades(HWND w,void *pixels) {
     Game original=g;
     show(TANK);
@@ -115,6 +136,7 @@ static void check_upgrades(HWND w,void *pixels) {
     food.batch[0].active=true;
     for(int i=0;i<2;i++)
         food.batch[0].grain[i]=(Grain){.live=true,.eater=g.pet[i].uid,.bite_ms=BITE_MS};
+    last-=TANK_STEP_MS;
     frame(w);
     assert(upgrades[0].uid==g.pet[0].uid && upgrades[0].level==2);
     assert(!upgrades[1].uid && !food.leveled[1] && effects_active());
@@ -133,6 +155,7 @@ static void check_upgrades(HWND w,void *pixels) {
         food.batch[0].grain[i]=(Grain){.live=true,.eater=g.pet[i].uid,.bite_ms=BITE_MS};
     }
     memset(upgrades,0,sizeof upgrades);
+    last-=TANK_STEP_MS;
     frame(w);
     assert(upgrades[0].uid==g.pet[1].uid && upgrades[1].uid==g.pet[2].uid);
     now+=500;
@@ -527,6 +550,7 @@ int main(void) {
                            NULL, NULL, wc.hInstance, NULL);
     assert(w);
     check_panels();
+    check_cadence();
     check_care(w,pixels);
     check_upgrades(w,pixels);
     check_sliding(w,pixels);

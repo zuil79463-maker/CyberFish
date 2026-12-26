@@ -424,6 +424,8 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
         int intensity = limit((f->thrust + abs(f->vy)) * 85 / speed + abs(f->bend) / 4, 0, 150);
         f->effort = approach(f->effort, 24 + intensity, 1 + ms / 5);
         int tempo = i == 3 ? 100 : 52 + f->effort / 2;
-        f->animation += ms * tempo / 100;
+        // Retain sub-millisecond beats instead of truncating each frame.
+        int remainder=(int)((f->clock-ms)%100)*tempo%100;
+        f->animation+=(ms*tempo+remainder)/100;
     }
 }

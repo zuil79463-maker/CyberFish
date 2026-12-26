@@ -413,6 +413,22 @@ static void update_preview(int ms) {
 }
 #include "care.h"
 static void pair_hold(uint64_t tick);
+// Feeding, turns and fin motion share one clock. Paints and pointer messages
+// can arrive in bursts. Never advance a fish twice for the same elapsed time.
+enum { TANK_STEP_MS=16 };
+static int tank_remainder;
+static bool step_tank(int elapsed,MotionInput input) {
+    bool dirty=false;
+    tank_remainder+=elapsed;
+    while (tank_remainder>=TANK_STEP_MS) {
+        tank_remainder-=TANK_STEP_MS;
+        if (swim(&g,&food,TANK_STEP_MS,input)) {
+            record_upgrades();
+            dirty=true;
+        }
+    }
+    return dirty;
+}
 static void frame(HWND w) {
     now = GetTickCount64();
     int ms = (int)min(100ULL, now - last);
@@ -425,10 +441,7 @@ static void frame(HWND w) {
         x = ((GetKeyState(VK_RIGHT) < 0) - (GetKeyState(VK_LEFT) < 0)) * 30000;
         y = ((GetKeyState(VK_DOWN) < 0) - (GetKeyState(VK_UP) < 0)) * 30000;
     }
-    if (swim(&g, &food, ms, (MotionInput){x, y, true})) {
-        record_upgrades();
-        dirty = true;
-    }
+    dirty |= step_tank(ms,(MotionInput){x,y,true});
     if (dirty || now >= save_at)
         save();
     if (preview.active) {
@@ -1217,7 +1230,7 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         SetTimer(w, 1, 16, NULL);
         return 0;
     case WM_TIMER:
-        if (panel.active || effects_active() || slide_left || (down && stage_page(page)) || preview.active || transitioning || sheet_visible() || demo.active || GetTickCount64() - last >= 45) frame(w);
+        if ((page==TANK && !IsIconic(w)) || panel.active || effects_active() || slide_left || (down && stage_page(page)) || preview.active || transitioning || sheet_visible() || demo.active || GetTickCount64() - last >= 45) frame(w);
         return 0;
     case WM_SIZE:
         width = max(3, min((int)LOWORD(lp), (int)HIWORD(lp) * 3 / 2));
