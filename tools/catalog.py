@@ -9,7 +9,6 @@ def generate():
         label=Image.new('L',(208,28))
         draw=ImageDraw.Draw(label)
         draw.text((104,13),name,fill=255,font=font,anchor='mm')
-        blob.extend(bytes([1,0]))
         blob.extend(label.tobytes())
     dest=Path(__file__).resolve().parents[1]/'main/fish/catalog.dat'
     dest.write_bytes(blob)

@@ -412,7 +412,7 @@ static void scene(Draw *list, int count, bool tank, WriteBand write) {
 void render_aquarium(const Aquarium *tank, WriteBand write) {
     Draw list[SPECIES];
     int count = 0;
-    for (int i = 0; i < SPECIES; i++) {
+    for (int i = 0; i < tank->count; i++) {
         const FishInstance *f = tank->fish + i;
         int x = (f->x - tank->camera.x) >> 4, y = (f->y - tank->camera.y) >> 4;
         int r = (f->radius + 12) * 16;
@@ -423,7 +423,7 @@ void render_aquarium(const Aquarium *tank, WriteBand write) {
             list[n] = list[n - 1];
             n--;
         }
-        list[n] = (Draw){.fish = tank_models + i,
+        list[n] = (Draw){.fish = tank_models + f->species,
                          .cx = x,
                          .cy = y,
                          .time = f->animation,
@@ -460,7 +460,7 @@ void render_fish(int species, int angle, uint32_t ms, int brightness, WriteBand 
         int rows = min(BAND, 28 - y);
         uint8_t *rgb = buffers[frame_buffer++ & 1];
         for (int i = 0; i < rows * 208; i++) {
-            int alpha = entry[2 + y * 208 + i] * brightness;
+            int alpha = entry[y * 208 + i] * brightness;
             for (int k = 0; k < 3; k++)
                 rgb[3 * i + k] = alpha * 230 >> 16;
         }

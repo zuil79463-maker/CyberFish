@@ -874,8 +874,8 @@ def generate(path):
                             (k,k,k,len(v),len(f),o,*rates[k],motion)])
         array('Fish','tank_models',reduced,'')
         data=(Path(__file__).resolve().parents[1]/'main/fish/catalog.dat').read_bytes()
-        assert len(data)==5826*len(entries)
-        offsets=[str(k*5826) for k in range(len(entries))]
+        assert len(data)==5824*len(entries)
+        offsets=[str(k*5824) for k in range(len(entries))]
         array('Fish','models',entries,'')
         array('uint32_t','offsets',[offsets],'')
         array('uint8_t','catalog',(map(str,data[p:p+128]) for p in range(0,len(data),128)),'')

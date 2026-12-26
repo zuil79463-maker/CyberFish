@@ -42,8 +42,9 @@ enum { COLS = 4, ROWS = 4, CELLS = COLS * ROWS, CW = TANK_W / COLS, CH = TANK_H 
 static int cell(int x, int y) {
     return limit(x / CW, 0, COLS - 1) + COLS * limit(y / CH, 0, ROWS - 1);
 }
-static void destination(Aquarium *a, int i, bool first) {
-    FishInstance *f = a->fish + i;
+static void destination(Aquarium *a, int slot, bool first) {
+    FishInstance *f = a->fish + slot;
+    int i = f->species;
     int x = f->x / UNIT, y = f->y / UNIT;
     int roll = rnd(a, 100);
     f->activity = first                                        ? CRUISE
@@ -63,8 +64,8 @@ static void destination(Aquarium *a, int i, bool first) {
     // Count current occupants twice and incoming swimmers once. Recompute only
     // on retarget, so crossing a cell boundary cannot trigger a sudden turn.
     int load[CELLS] = {0};
-    for (int j = 0; j < SPECIES; j++)
-        if (j != i) {
+    for (int j = 0; j < a->count; j++)
+        if (j != slot) {
             FishInstance *g = a->fish + j;
             int here = cell(g->x / UNIT, g->y / UNIT), there = cell(g->tx, g->ty);
             load[here] += 2;
@@ -124,11 +125,12 @@ static void destination(Aquarium *a, int i, bool first) {
 
 // Predict close passes half a second ahead. Split depth first; only near
 // neighbours require vertical steering or braking. Never reverse the heading.
-static int avoid(const Aquarium *a, int i, int *vx, int *vy) {
-    const FishInstance *f = a->fish + i;
+static int avoid(const Aquarium *a, int slot, int *vx, int *vy) {
+    const FishInstance *f = a->fish + slot;
+    int i = f->species;
     int depth = 0, lift = 0, brake = 0;
-    for (int j = 0; j < SPECIES; j++)
-        if (j != i) {
+    for (int j = 0; j < a->count; j++)
+        if (j != slot) {
             const FishInstance *g = a->fish + j;
             int dx = (f->x - g->x) / UNIT, dy = (f->y - g->y) / UNIT;
             int dz = (f->z - g->z) / UNIT;
@@ -139,9 +141,9 @@ static int avoid(const Aquarium *a, int i, int *vx, int *vy) {
             if (distance >= 14400)
                 continue;
             int pressure = (14400 - distance) * (88 - abs(dz)) / 14400;
-            depth += (f->z == g->z ? i < j : f->z < g->z) ? -pressure : pressure;
+            depth += (f->z == g->z ? slot < j : f->z < g->z) ? -pressure : pressure;
             if (distance < 10000 && abs(dz) < 58) {
-                lift += (abs(dy) < 6 ? i < j : dy < 0) ? -pressure : pressure;
+                lift += (abs(dy) < 6 ? slot < j : dy < 0) ? -pressure : pressure;
                 if (dx * (*vx) < 0 && distance < 6400)
                     brake = limit(brake + pressure, 0, 80);
             }
@@ -152,28 +154,47 @@ static int avoid(const Aquarium *a, int i, int *vx, int *vy) {
     return limit(depth, -90, 90);
 }
 void aquarium_init(Aquarium *a, uint32_t seed) {
-    *a = (Aquarium){.camera = {WIDTH * 128, HEIGHT * 128, 0, 0}, .random = seed ? seed : 1};
+    aquarium_stock(a, seed, NULL, SPECIES);
+}
+bool aquarium_stock(Aquarium *a, uint32_t seed, const int *species, int count) {
+    if (count < 1 || count > SPECIES)
+        return false;
+    for (int j = 0; species && j < count; j++)
+        if ((unsigned)species[j] >= SPECIES)
+            return false;
+    *a = (Aquarium){.count = count, .camera = {WIDTH * 128, HEIGHT * 128, 0, 0}, .random = seed ? seed : 1};
     // Distribute the first frame across the tank, with several fish in view.
     static const int start[SPECIES][2] = {
         {365, 235}, {635, 397}, {130, 125}, {802, 161}, {485, 534}, {160, 541}, {508, 343},
         {215, 356}, {620, 125}, {319, 415}, {789, 520}, {880, 338}, {481, 111}};
-    for (int i = 0; i < SPECIES; i++) {
-        FishInstance *f = &a->fish[i];
+    for (int slot = 0; slot < a->count; slot++) {
+        FishInstance *f = a->fish + slot;
+        int i = f->species = species ? species[slot] : slot;
+        f->uid = slot + 1;
+        f->growth = f->pace = 100;
         f->radius = habits[i].size * 7 / 10 + 5;
-        f->x = start[i][0] * UNIT;
-        f->y = start[i][1] * UNIT;
+        f->x = start[slot][0] * UNIT;
+        f->y = start[slot][1] * UNIT;
         f->z = rnd(a, 256) * UNIT;
         f->animation = rnd(a, 60000);
         f->clock = f->animation;
         f->effort = 100;
         f->scale = habits[i].size * UNIT / habits[i].length;
         margins(f, i);
+        if (species) {
+            if (count <= 3) {
+                f->x = (330 + slot * 150) * UNIT;
+                f->y = (245 + slot * 72) * UNIT;
+            }
+            f->y = limit(f->y, (floor_y(i) + f->margin_y) * UNIT, (TANK_H - f->margin_y) * UNIT);
+        }
     }
-    for (int i = 0; i < SPECIES; i++) {
-        FishInstance *f = a->fish + i;
-        destination(a, i, true);
-        f->yaw = f->turn = f->tx > start[i][0] ? 180000 : 0;
+    for (int slot = 0; slot < a->count; slot++) {
+        FishInstance *f = a->fish + slot;
+        destination(a, slot, true);
+        f->yaw = f->turn = f->tx > f->x / UNIT ? 180000 : 0;
     }
+    return true;
 }
 static void pan(int *pos, int *speed, int tilt, int ms, int extent) {
     int target = limit(abs(tilt) - 4000, 0, 26000) * 240 / 26000;
@@ -193,8 +214,9 @@ static int turn_duration(int i) {
     int base_ms = habits[i].turn_ms + (i == 3 || i == 9 ? 0 : 450);
     return base_ms * 120 / 100;
 }
-static int steer(Aquarium *a, int i, int wanted, int ms, bool wall) {
-    FishInstance *f = a->fish + i;
+static int steer(Aquarium *a, int slot, int wanted, int ms, bool wall) {
+    FishInstance *f = a->fish + slot;
+    int i = f->species;
     int duration = turn_duration(i);
     f->lock_ms = limit(f->lock_ms - ms, 0, 900);
     if (!f->arc && (!f->lock_ms || wall) && abs(wanted) > 3 &&
@@ -257,15 +279,16 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
         pan(&c->x, &c->vx, input.x, ms, TANK_W - WIDTH);
         pan(&c->y, &c->vy, input.y, ms, TANK_H - HEIGHT);
     }
-    for (int i = 0; i < SPECIES; i++) {
-        FishInstance *f = &a->fish[i];
+    for (int slot = 0; slot < a->count; slot++) {
+        FishInstance *f = a->fish + slot;
+        int i = f->species;
         int x = f->x / UNIT, y = f->y / UNIT;
         f->remaining -= ms;
         if (!f->arc &&
             (f->remaining <= 0 || (f->activity != REST && abs(x - f->tx) + abs(y - f->ty) < 24)))
-            destination(a, i, false);
+            destination(a, slot, false);
         f->clock += ms;
-        int speed = habits[i].speed;
+        int speed = habits[i].speed * f->pace / 100;
         // Reserve only the approach leg of a turn, not a full half-turn.
         int gap_x = (x < TANK_W / 2 ? x : TANK_W - x) - f->margin_x;
         int gap_top = y - floor_y(i) - f->margin_y;
@@ -309,7 +332,7 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
             vy += drift / 4096;
         else if (f->activity != REST)
             vy += speed * drift / 122880;
-        int depth_push = avoid(a, i, &vx, &vy);
+        int depth_push = avoid(a, slot, &vx, &vy);
         if (left && vx < 0)
             vx = limit(-vx, 5, speed);
         if (right && vx > 0)
@@ -318,7 +341,7 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
             vy = 4;
         if (gap_bottom <= 6 && vy > 0)
             vy = -4;
-        int forward = steer(a, i, vx, ms, left || right);
+        int forward = steer(a, slot, vx, ms, left || right);
         int step = 1 + ms * speed / 450;
         bool swimmer = i != 3 && i != 9;
         bool cruising = swimmer && !f->arc;
@@ -371,6 +394,7 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
         } else
             f->z = limit(approach(f->z, f->tz * UNIT, ms * 5) + depth_push * ms / 4, 0, 255 * UNIT);
         f->scale = habits[i].size * (224 + f->z / 1024) / habits[i].length;
+        f->scale = f->scale * f->growth / 100;
         margins(f, i);
         f->x = limit(f->x + f->vx * ms * UNIT / 1000, f->margin_x * UNIT,
                      (TANK_W - f->margin_x) * UNIT);

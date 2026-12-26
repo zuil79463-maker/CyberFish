@@ -14,11 +14,8 @@ static void paint(int x, int y, int w, int h, const uint8_t *rgb) {
         memcpy(&frame[y + i][x][0], rgb + i * w * 3, w * 3);
 }
 static void verify_frames(void) {
-    int levels[4] = {0};
     for (int k = 0; k < SPECIES; k++) {
-        const uint8_t *entry = catalog + offsets[k];
-        assert(entry[0] >= 1 && entry[0] <= 3);
-        levels[entry[0]]++;
+        assert(offsets[k] == (unsigned)k * 208 * 28);
         for (int deg = 0; deg < 360; deg++) {
             int angle = deg * 1000, now = deg * 67;
             render_fish(k, angle, now, 256, paint);
@@ -43,7 +40,6 @@ static void verify_frames(void) {
         memset(expected, 0, sizeof expected);
         assert(memcmp(frame, expected, sizeof frame) == 0);
     }
-    assert(levels[1] == SPECIES && !levels[2] && !levels[3]);
 }
 static void verify_controls(void) {
     Viewer v;

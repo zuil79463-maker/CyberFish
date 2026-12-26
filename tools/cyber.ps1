@@ -1,0 +1,20 @@
+param([string]$Python='C:\Espressif\tools\python\v5.3.6\venv\Scripts\python.exe',[string]$Compiler='gcc')
+$ErrorActionPreference='Stop'
+Set-Location (Split-Path -Parent $PSScriptRoot)
+if (!(Test-Path $Python)) { $Python='python' }
+New-Item -ItemType Directory -Force build-host | Out-Null
+& $Python tools/models.py build-host/models.c
+if ($LASTEXITCODE) { throw 'models failed' }
+$common=@('-O2','-std=c11','-Wall','-Wextra','-Werror','-Imain','-Itools','main/aquarium.c','main/viewer.c','main/render/renderer.c','main/game.c','build-host/models.c')
+& $Compiler @common tools/cyber.c -mwindows -lgdi32 -static -o build-host/CyberFish.exe
+if ($LASTEXITCODE) { throw 'CyberFish failed' }
+& $Compiler @common tests/ui_check.c -lgdi32 -o build-host/ui_check.exe
+if ($LASTEXITCODE) {throw 'UI test compile failed'}
+& .\build-host\ui_check.exe
+if ($LASTEXITCODE) {throw 'UI test failed'}
+foreach ($test in @('game_check','check')) {
+ & $Compiler @common "tests/$test.c" -o "build-host/$test.exe"
+ if ($LASTEXITCODE) {throw "$test compile failed"}
+ & ".\build-host\$test.exe"
+ if ($LASTEXITCODE) {throw "$test failed"}
+}
