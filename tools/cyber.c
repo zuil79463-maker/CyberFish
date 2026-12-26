@@ -55,6 +55,12 @@ static struct {
     int id;
 } buttons[48];
 static int count;
+static DWORD tank_image[HEIGHT*2][WIDTH*2];
+static void tank_band(int x,int y,int w,int h,const uint8_t *b) {
+    for (int j=0;j<h;j++)
+        for (int i=0;i<w;i++,b+=3)
+            tank_image[y+j][x+i]=(b[0]<<16)|(b[1]<<8)|b[2];
+}
 static void band(int x, int y, int w, int h, const uint8_t *b) {
     for (int j = 0; j < h; j++)
         for (int i = 0; i < w; i++, b += 3)
@@ -384,7 +390,7 @@ static void update_preview(int ms) {
     background.fish[selected] = background.fish[--background.count];
     memset(image,0,sizeof image);
     reset_damage();
-    render_aquarium(&background,band);
+    render_desktop(&background,NULL,tank_band);
     const FishInstance *f = &g.tank.fish[selected];
     float t = (float)(now-preview.start)/PREVIEW_MS;
     float u = t*t*(3.f-2.f*t);
@@ -457,7 +463,7 @@ static void frame(HWND w) {
     } else if (page == TANK) {
         if (now >= hide)
             menu = false;
-        render_feeding(&g.tank,food.jaw,band);
+        render_desktop(&g.tank,food.jaw,tank_band);
     } else if (stage_page(page) || sheet_visible()) {
         gallery_time = (gallery_time + ms) % 12000;
         if (!down) advance_slide(ms);
@@ -714,11 +720,11 @@ static void draw_page(void) {
     }
     if (page == TANK) {
         BITMAPINFO bi = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER),
-                                       .biWidth = WIDTH,
-                                       .biHeight = -HEIGHT,
+                                       .biWidth = 2*WIDTH,
+                                       .biHeight = -2*HEIGHT,
                                        .biPlanes = 1,
                                        .biBitCount = 32}};
-        StretchDIBits(screen, 0, 0, 960, 640, 0, 0, WIDTH, HEIGHT, image, &bi, DIB_RGB_COLORS,
+        StretchDIBits(screen, 0, 0, 960, 640, 0, 0, 2*WIDTH, 2*HEIGHT, tank_image, &bi, DIB_RGB_COLORS,
                       SRCCOPY);
         for (int k = 0; k < FOOD_BATCHES; k++)
             for (int i = 0; i < GRAINS; i++) {

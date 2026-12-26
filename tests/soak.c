@@ -8,7 +8,7 @@
 #include "render/renderer.h"
 static unsigned long long bytes;
 static void emit(int x,int y,int w,int h,const uint8_t *b) {
-    assert(b && x>=0 && y>=0 && x+w<=WIDTH && y+h<=HEIGHT);
+    assert(b && x>=0 && y>=0 && x+w<=2*WIDTH && y+h<=2*HEIGHT);
     bytes+=(unsigned)w*h*2;
 }
 int main(int argc,char **argv) {
@@ -31,7 +31,7 @@ int main(int argc,char **argv) {
         Aquarium last=a;
         QueryPerformanceCounter(&start);
         aquarium_step(&a,16,tilt);
-        render_aquarium(&a,emit);
+        render_desktop(&a,NULL,emit);
         QueryPerformanceCounter(&end);
         double dt=(end.QuadPart-start.QuadPart)*1000.0/freq.QuadPart;
         total+=dt;

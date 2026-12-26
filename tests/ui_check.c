@@ -106,6 +106,30 @@ static void check_pairing(HWND w,void *pixels) {
     show(TANK);
     puts("PASS: breeding cards, wheel and drag scrolling, rejection, fee, hatch and return");
 }
+static void check_desktop_mesh(void) {
+    static DWORD expected[HEIGHT*2][WIDTH*2];
+    for (int k=0;k<SPECIES;k++) {
+        int types[SPECIES];
+        for (int j=0;j<SPECIES;j++) types[j]=k;
+        Aquarium tank;
+        assert(aquarium_stock(&tank,1234,types,SPECIES));
+        for (int j=0;j<SPECIES;j++) {
+            tank.fish[j].x=(300+j%4*110)*UNIT;
+            tank.fish[j].y=(200+j/4*75)*UNIT;
+            tank.fish[j].yaw=(j*27000)%360000;
+        }
+        render_desktop(&tank,NULL,tank_band);
+        memcpy(expected,tank_image,sizeof expected);
+        memset(tank_image,0,sizeof tank_image);
+        render_desktop(&tank,NULL,tank_band);
+        assert(!memcmp(expected,tank_image,sizeof expected));
+    }
+    Aquarium empty={0};
+    render_desktop(&empty,NULL,tank_band);
+    memset(expected,0,sizeof expected);
+    assert(!memcmp(expected,tank_image,sizeof expected));
+    puts("PASS: 960x640 desktop redraw and clear with 13 full meshes for every species");
+}
 static void check_cadence(void) {
     Game original=g;
     Food initial=food;
@@ -328,7 +352,7 @@ int main(void) {
     small = font(19, 400);
     show(TANK);
     swim(&g, &food, 50, (MotionInput){0});
-    render_aquarium(&g.tank, band);
+    render_desktop(&g.tank,NULL,tank_band);
     draw();
     capture("build-host/tank.bgra", pixels);
     Aquarium original = g.tank;
@@ -549,6 +573,7 @@ int main(void) {
     HWND w = CreateWindowW(wc.lpszClassName, L"F8 check", WS_POPUP, 0, 0, 960, 640,
                            NULL, NULL, wc.hInstance, NULL);
     assert(w);
+    check_desktop_mesh();
     check_panels();
     check_cadence();
     check_care(w,pixels);

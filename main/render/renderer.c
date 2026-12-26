@@ -19,12 +19,16 @@ typedef struct {
     int left, right;
 } Range;
 enum { BANDS = (HEIGHT + BAND - 1) / BAND };
-enum { POOL_VERTICES = SPECIES * 450, POOL_FACES = SPECIES * 850 };
+#ifdef _WIN32
+enum { POOL_VERTICES=SPECIES*MAX_VERTICES, POOL_FACES=SPECIES*MAX_FACES, BUFFER_SCALE=4 };
+#else
+enum { POOL_VERTICES=SPECIES*450, POOL_FACES=SPECIES*850, BUFFER_SCALE=1 };
+#endif
 static Point points[POOL_VERTICES];
 static uint32_t bands[POOL_FACES];
 
-static DMA_ATTR uint8_t buffers[2][BAND_BYTES];
-static int16_t depth[WIDTH * BAND];
+static DMA_ATTR uint8_t buffers[2][BAND_BYTES*BUFFER_SCALE];
+static int16_t depth[WIDTH * BAND*BUFFER_SCALE];
 static unsigned frame_buffer;
 
 static inline int min(int a, int b) { return a < b ? a : b; }
@@ -309,6 +313,29 @@ static inline Edge intersect(const Point *a, const Point *b, int y) {
                   a->u * 65536 + (b->u - a->u) * f * 2, a->v * 65536 + (b->v - a->v) * f * 2,
                   a->light * 256 + (((b->light - a->light) * f) >> 7)};
 }
+static inline unsigned unpack565(unsigned pixel) {
+    unsigned c=((pixel&0xf800)<<8)|((pixel&0x7e0)<<5)|((pixel&31)<<3);
+    return c|((c>>5)&0x070007)|((c>>6)&0x0300);
+}
+#ifdef _WIN32
+static inline unsigned mix_rgb(unsigned a,unsigned b,unsigned t) {
+    unsigned rb=((a&0xff00ff)*(256-t)+(b&0xff00ff)*t)>>8;
+    unsigned g=((a&0xff00)*(256-t)+(b&0xff00)*t)>>8;
+    return (rb&0xff00ff)|(g&0xff00);
+}
+// Interpolate in RGB, never across two different strips of the fin atlas.
+static inline unsigned sample_texture(const uint16_t *tex,int u,int v) {
+    int x=max(0,u-32768), y=max(0,v-32768);
+    int col=x>>16, row=y>>16;
+    int right=col<255 && (row<FIN_ROW || (col&63)!=63);
+    int bottom=(row==127 || row==191 || row==255)?0:STRIDE;
+    const uint16_t *p=tex+row*STRIDE+col;
+    unsigned fx=(x>>8)&255,fy=(y>>8)&255;
+    unsigned a=mix_rgb(unpack565(p[0]),unpack565(p[right]),fx);
+    unsigned b=mix_rgb(unpack565(p[bottom]),unpack565(p[bottom+right]),fx);
+    return mix_rgb(a,b,fy);
+}
+#endif
 static inline void span(Edge a, Edge b, int row, int lo, int hi, const Fish *model, uint8_t *rgb,
                         bool fin) {
     if (a.x > b.x) {
@@ -331,14 +358,15 @@ static inline void span(Edge a, Edge b, int row, int lo, int hi, const Fish *mod
     for (int x = start; x < end; x++, u += du, v += dv, z += dz, l += dl, dst += 3, d++) {
         if ((z >> 8) <= *d)
             continue;
-        int uv = (v >> 16) * STRIDE + (u >> 16);
 #ifndef ESP_PLATFORM
         assert((u >> 16) >= 0 && (u >> 16) < STRIDE);
         assert((v >> 16) >= 0 && (v >> 16) < 256);
 #endif
-        unsigned pixel = model->texture[uv];
-        unsigned c = ((pixel & 0xf800) << 8) | ((pixel & 0x7e0) << 5) | ((pixel & 31) << 3);
-        c |= ((c >> 5) & 0x070007) | ((c >> 6) & 0x0300);
+#ifdef _WIN32
+        unsigned c=sample_texture(model->texture,u,v);
+#else
+        unsigned c=unpack565(model->texture[(v>>16)*STRIDE+(u>>16)]);
+#endif
         *d = z >> 8;
         unsigned light = l >> 8;
         unsigned r = ((c >> 16) & 255) * light >> 8, g = ((c >> 8) & 255) * light >> 8,
@@ -390,7 +418,13 @@ void reset_damage(void) {
     memset(previous, 0, sizeof previous);
     was_tank = false;
 }
-static void scene(Draw *list, int count, bool tank, WriteBand write) {
+static void scene(Draw *list, int count, bool tank, int pixels, WriteBand write) {
+    uint32_t *history=previous;
+#ifdef _WIN32
+    // The simulator keeps a separate, persistent tank surface during previews.
+    static uint32_t desktop_previous[BANDS];
+    if (pixels==2) history=desktop_previous;
+#endif
     uint32_t dirty[BANDS] = {0};
     int vertices = 0, faces = 0;
     for (int n = 0; n < count; n++) {
@@ -425,19 +459,28 @@ static void scene(Draw *list, int count, bool tank, WriteBand write) {
             d->visible |= mask;
         }
     }
+    // Keep tile coverage in world coordinates, then rasterize at native resolution.
+    if (pixels==2) {
+        for (int i=0;i<vertices;i++) {
+            points[i].x*=2;
+            points[i].y*=2;
+        }
+    }
     for (int j = 0; j < BANDS; j++) {
-        uint32_t columns = previous[j] | dirty[j];
-        previous[j] = dirty[j];
+        uint32_t columns = history[j] | dirty[j];
+        history[j] = dirty[j];
         // Erase the single-fish label once on entry.
-        if (tank && !was_tank && (j + 1) * BAND > 282)
+        if (pixels==1 && tank && !was_tank && (j + 1) * BAND > 282)
             columns |= 0x3fff00;
         while (columns) {
             int left = __builtin_ctz(columns), right = left + 1;
             while (columns & (1u << right))
                 right++;
             columns &= ~((1u << right) - 1);
-            Range box = {16 * left, 16 * right};
+            Range box = {16 * pixels * left, 16 * pixels * right};
             int top = j * BAND, h = min(BAND, HEIGHT - top), w = box.right - box.left;
+            top*=pixels;
+            h*=pixels;
             uint8_t *rgb = buffers[frame_buffer++ & 1];
             memset(depth, 0, w * h * sizeof *depth);
             memset(rgb, 0, w * h * 3);
@@ -458,13 +501,13 @@ static void scene(Draw *list, int count, bool tank, WriteBand write) {
             write(box.left, top, w, h, rgb);
         }
     }
-    was_tank = tank;
+    if (pixels==1) was_tank = tank;
 }
 
 void render_aquarium(const Aquarium *tank, WriteBand write) {
     render_feeding(tank,NULL,write);
 }
-void render_feeding(const Aquarium *tank, const int *jaw, WriteBand write) {
+static void render_tank(const Aquarium *tank,const int *jaw,int pixels,WriteBand write) {
     Draw list[SPECIES];
     int count = 0;
     for (int i = 0; i < tank->count; i++) {
@@ -481,7 +524,7 @@ void render_feeding(const Aquarium *tank, const int *jaw, WriteBand write) {
         int open=jaw ? jaw[i] : 0;
         if (open && f->species!=3)
             x-=3*open*f->scale/4096*sine_mdeg(f->yaw+90000)/16384;
-        list[n] = (Draw){.fish = tank_models + f->species,
+        list[n] = (Draw){.fish = (pixels==2 ? models : tank_models) + f->species,
                          .species = f->species, .jaw = open,
                          .cx = x,
                          .cy = y,
@@ -500,8 +543,16 @@ void render_feeding(const Aquarium *tank, const int *jaw, WriteBand write) {
     // Far to near for alpha blending. Keep separate depth intervals for each swimmer.
     for (int n = 0; n < count; n++)
         list[n].depth_base = 1024 + 2048 * n;
-    scene(list, count, true, write);
+    scene(list,count,true,pixels,write);
 }
+void render_feeding(const Aquarium *tank,const int *jaw,WriteBand write) {
+    render_tank(tank,jaw,1,write);
+}
+#ifdef _WIN32
+void render_desktop(const Aquarium *tank,const int *jaw,WriteBand write) {
+    render_tank(tank,jaw,2,write);
+}
+#endif
 
 // Use the detailed showcase mesh with the aquarium spine and fin animation.
 void render_swimmer(const FishInstance *pose, WriteBand write) {
@@ -511,7 +562,7 @@ void render_swimmer(const FishInstance *pose, WriteBand write) {
                 .effort = pose->effort, .pitch = pose->pitch,
                 .brightness = 256, .scale = UNIT, .cx = WIDTH * 8,
                 .cy = HEIGHT * 8, .depth_base = 4096};
-    scene(&one, 1, false, write);
+    scene(&one, 1, false, 1, write);
 }
 
 void render_fish(int species, int angle, uint32_t ms, int brightness, WriteBand write) {
@@ -525,7 +576,7 @@ void render_fish(int species, int angle, uint32_t ms, int brightness, WriteBand 
                 .cx = WIDTH * 8,
                 .cy = HEIGHT * 8,
                 .depth_base = 4096};
-    scene(&one, 1, false, write);
+    scene(&one, 1, false, 1, write);
     for (int y = 0; y < 28; y += BAND) {
         int rows = min(BAND, 28 - y);
         uint8_t *rgb = buffers[frame_buffer++ & 1];

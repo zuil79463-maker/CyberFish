@@ -1,6 +1,6 @@
 # CyberFish · 3D 赛博鱼缸
 
-Windows 养成版基于 ShowFish 6f34f71。运行 `build-host\CyberFish.exe`，可拖动窗口边缘等比缩放。首次进入赠送蓝吊鱼、小丑鱼、黄吊鱼和 100 金币。
+Windows 养成版基于 ShowFish 6f34f71。电脑版鱼缸以 960 × 640 分辨率绘制，使用展示台的精细模型和双线性纹理过滤。ESP32 保留 480 × 320 分辨率与精简模型。运行 `build-host\CyberFish.exe`，可拖动窗口边缘等比缩放。首次进入赠送蓝吊鱼、小丑鱼、黄吊鱼和 100 金币。
 
 ## 操作
 
