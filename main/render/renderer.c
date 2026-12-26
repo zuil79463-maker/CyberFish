@@ -82,7 +82,7 @@ static void project(const Draw *draw) {
                   fish->motion != SEAHORSE;
     if (curved) {
         int stroke = min(38, draw->effort / 4);
-        if (fish->motion == FAN_WING)
+        if (fish->motion == FAN_WING || fish->motion == GURNARD)
             stroke = stroke * 2 / 3;
         if (fish->motion == HALFMOON)
             stroke = stroke * 3 / 4;
@@ -111,16 +111,33 @@ static void project(const Draw *draw) {
             if (v->gill) {
                 // Keep each paddle on one stroke phase even where its tip crosses x=0.
                 bool fore = v->gill == 255;
-                int stroke = flap + (fore ? 0 : 220) - v->flap / 4;
+                int stroke = flap + (fore ? 0 : 220) - v->flap / (fore ? 2 : 4);
                 y += v->flap * sn(stroke) >> (fore ? 13 : 15);
                 x += v->flap * cs(stroke) >> (fore ? 14 : 15);
-                z -= side * ((v->flap * sn(stroke)) >> 15);
+                if (fore) {
+                    // The paddle's V coordinate spans the leading and trailing edges.
+                    // Taper displacement to zero at the joint and the pointed tip.
+                    int taper = v->flap * (255 - v->flap) >> 7;
+                    int twist = taper * cs(stroke) >> 14;
+                    y += (v->v - 103) * twist >> 5;
+                    nx -= ny * twist >> 10;
+                    int drop = 8192 + sn(stroke);
+                    z -= side * ((v->flap * (drop * drop >> 14)) >> 16);
+                } else {
+                    z -= side * ((v->flap * sn(stroke)) >> 15);
+                }
             } else if (x < -1350) {
                 y += (x + 1350) * breathe >> 18;
             }
             break;
         case SEAHORSE:
-            z += v->flap * sn(flap - y / 4) >> 14;
+            if (v->flap && v->u >= 128) {
+                int stroke = flap - y / 5;
+                z += side * ((v->flap * sn(stroke)) >> 15);
+                x += v->flap * cs(stroke) >> 15;
+            } else if (v->flap) {
+                z += v->flap * sn(flap - y) >> 15;
+            }
             if (y > 640) {
                 int curl = wave - y / 8;
                 x += (y - 640) * sn(curl) >> 17;
@@ -128,10 +145,22 @@ static void project(const Draw *draw) {
             }
             break;
         default:
+            if (fish->motion == GURNARD && v->flap) {
+                // Sweep both membranes about their roots, keeping the two sides symmetric.
+                int spread = flap - v->flap / 2;
+                int reach = abs(z) - 400;
+                int swing = sn(spread) >> 3;
+                y += (reach * swing) >> 14;
+                z -= side * (((y - 160) * swing) >> 14);
+                x += (v->flap * cs(spread)) >> 15;
+                break;
+            }
             if (fish->motion == FAN_WING && v->flap) {
-                int sweep = flap - v->flap - v->u * 2;
+                int sweep = flap - (v->v - FIN_ROW) * 2 - v->u * 3;
                 y += v->flap * sn(sweep) >> 15;
                 z += side * ((v->flap * cs(sweep)) >> 15);
+                x -= v->flap * cs(sweep) >> 15;
+                break;
             }
             if (fish->motion == HALFMOON && v->v >= FIN_ROW && v->v < EYE_ROW) {
                 int reach = v->v - FIN_ROW;
@@ -205,7 +234,10 @@ static void project(const Draw *draw) {
         if (light > 216)
             light = 216 + (light - 216) / 2;
         light += max(0, spec - 113) * 3;
-        if (fish->motion == JELLY)
+        // Shell occupies atlas rows 0..78. Keep its reflection broad and muted.
+        if (fish->motion == TURTLE && v->v <= 78)
+            light = 157 + max(-48, diffuse * 3 / 4) + min(10, rim / 3);
+        else if (fish->motion == JELLY)
             light = 236 + (light >> 4);
         else if (v->v >= EYE_ROW)
             light = 256;

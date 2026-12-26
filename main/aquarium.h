@@ -10,10 +10,10 @@ typedef struct {
 typedef struct {
     int x, y, vx, vy;
 } Camera;
-typedef enum { CRUISE, REST, BURST } Activity;
+typedef enum { CRUISE, REST, BURST, VOYAGE } Activity;
 typedef struct {
     int x, y, z, vx, vy, tx, ty, tz; // positions Q8, velocity in pixels/s
-    int yaw, pitch, pitch_rate, turn, remaining, radius, scale;
+    int yaw, pitch, pitch_rate, turn, remaining, radius, margin_x, margin_y, scale;
     int turn_start, elapsed, lock_ms, bend, lead, trail, arc, effort, thrust;
     uint32_t clock;
     Activity activity;

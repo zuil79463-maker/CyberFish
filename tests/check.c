@@ -144,7 +144,9 @@ static void verify_tank(void) {
     swipe(&v, 500, 0, -96);
     assert(v.tank.camera.x == x && v.tank.camera.y == y);
     aquarium_init(&v.tank, 1234);
-    unsigned turning = 0;
+    unsigned turning = 0, voyages = 0;
+    int previous_arc[SPECIES] = {0}, turns = 0, near_pairs = 0;
+    int edge_samples = 0, center_samples = 0;
     int last_pitch[SPECIES] = {0}, last_step[SPECIES] = {0};
     for (int t = 0; t < 36000; t++) {
         aquarium_step(
@@ -152,8 +154,22 @@ static void verify_tank(void) {
             (MotionInput){(t / 70 % 2 ? 1 : -1) * 30000, (t / 51 % 2 ? 1 : -1) * 21000, true});
         for (int k = 0; k < SPECIES; k++) {
             FishInstance *f = v.tank.fish + k;
-            assert(f->x >= f->radius * UNIT && f->x <= (TANK_W - f->radius) * UNIT);
-            assert(f->y >= f->radius * UNIT && f->y <= (TANK_H - f->radius) * UNIT);
+            assert(f->x >= f->margin_x * UNIT && f->x <= (TANK_W - f->margin_x) * UNIT);
+            assert(f->y >= ((k == 5 ? 420 : 0) + f->margin_y) * UNIT &&
+                   f->y <= (TANK_H - f->margin_y) * UNIT);
+            if (f->activity == VOYAGE)
+                voyages |= 1u << k;
+            turns += f->arc && !previous_arc[k];
+            previous_arc[k] = f->arc;
+            for (int j = 0; j < k; j++) {
+                FishInstance *other = &v.tank.fish[j];
+                int dx = f->x / UNIT - other->x / UNIT, dy = f->y / UNIT - other->y / UNIT;
+                if (dx * dx + dy * dy < 3600 && abs(f->z - other->z) < 40 * UNIT)
+                    near_pairs++;
+            }
+            int x_pos = f->x / UNIT, y_pos = f->y / UNIT;
+            edge_samples += x_pos < 120 || x_pos >= 840 || y_pos < 120 || y_pos >= 520;
+            center_samples += x_pos >= 240 && x_pos < 720 && y_pos >= 160 && y_pos < 480;
             assert(f->yaw >= 0 && f->yaw <= 360000);
             // Bound the frame-to-frame pitch acceleration at 20 Hz, even
             // when avoidance, target changes or banked turns reverse a climb.
@@ -176,6 +192,13 @@ static void verify_tank(void) {
             assert(memcmp(expected, frame, sizeof frame) == 0);
         }
     }
+    printf("Tank occupancy: edges %.2f%%, center %.2f%%\n", edge_samples * 100. / (36000 * SPECIES),
+           center_samples * 100. / (36000 * SPECIES));
+    printf("Turns %d, close pair samples %d\n", turns, near_pairs);
+    assert(voyages == (((1u << SPECIES) - 1) & ~(1u << 3) & ~(1u << 9)));
+    assert(turns < 2600 && near_pairs < 5000);
+    assert(edge_samples > 36000 * SPECIES * 25 / 100);
+    assert(center_samples < 36000 * SPECIES * 45 / 100);
     assert(turning == (1u << SPECIES) - 1);
     v.tank.camera = (Camera){0};
     for (int k = 0; k < SPECIES; k++) {
@@ -217,9 +240,11 @@ static void verify_turns(void) {
         f->lock_ms = 0;
         int head = 0, tail = 0, peak_head = 0, peak_tail = 0;
         int last_head = 0, last_tail = 0;
-        for (int n = 1; n <= 36; n++) {
+        // A halfmoon turn takes 2160 ms, rounded up to the next 50 ms frame.
+        for (int n = 1; n <= 44; n++) {
             int old = f->z;
             aquarium_step(&a, 50, (MotionInput){0});
+            assert((f->arc != 0) == (n < 44));
             assert(pass < 2 ? f->z >= old : f->z <= old);
             int body = (pass % 2 ? 180000 - abs(f->yaw - 180000) : abs(f->yaw - 180000));
             body = 512 - body * 512 / 180000;

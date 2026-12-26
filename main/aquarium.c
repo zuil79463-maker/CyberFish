@@ -21,23 +21,135 @@ static int rnd(Aquarium *a, int n) {
     return x % n;
 }
 static int floor_y(int i) { return i == 5 ? 420 : 0; }
-static void destination(Aquarium *a, int i, bool cruise) {
-    FishInstance *f = &a->fish[i];
-    int r = f->radius;
+// Side and vertical reach in model pixels, including moving fins. The
+// larger culling radius is independent of the swimming limits.
+static const int reach[SPECIES][2] = {{133, 95},  {114, 77},  {117, 94}, {105, 134}, {121, 87},
+                                      {126, 82},  {125, 110}, {158, 117}, {135, 101}, {88, 139},
+                                      {155, 119}, {132, 118}, {130, 90}};
+static void margins(FishInstance *f, int i) {
+    f->margin_x = (reach[i][0] * f->scale + 255) / UNIT + 3;
+    f->margin_y = (reach[i][1] * f->scale + 255) / UNIT + 3;
+}
+// Relative habitat weights from surface to bottom, then long cruise chance (%).
+static const struct {
+    int layer[4], voyage;
+} habitat[SPECIES] = {{{5, 5, 5, 5}, 42}, {{4, 6, 6, 4}, 10}, {{9, 7, 4, 2}, 30},
+                      {{9, 7, 3, 1}, 0},  {{4, 7, 7, 4}, 26}, {{0, 0, 2, 9}, 16},
+                      {{9, 7, 3, 2}, 20}, {{1, 3, 7, 9}, 30}, {{5, 5, 5, 5}, 46},
+                      {{4, 6, 6, 4}, 0},  {{2, 4, 7, 9}, 24}, {{1, 3, 6, 9}, 14},
+                      {{5, 5, 5, 5}, 40}};
+enum { COLS = 4, ROWS = 4, CELLS = COLS * ROWS, CW = TANK_W / COLS, CH = TANK_H / ROWS };
+static int cell(int x, int y) {
+    return limit(x / CW, 0, COLS - 1) + COLS * limit(y / CH, 0, ROWS - 1);
+}
+static void destination(Aquarium *a, int i, bool first) {
+    FishInstance *f = a->fish + i;
+    int x = f->x / UNIT, y = f->y / UNIT;
     int roll = rnd(a, 100);
-    f->activity = cruise                            ? CRUISE
-                  : roll < habits[i].pause          ? REST
-                  : (roll > 87 && i != 3 && i != 9) ? BURST
-                                                    : CRUISE;
-    f->remaining = f->activity == CRUISE ? 3000 + rnd(a, 7001) : 600 + rnd(a, 1401);
-    f->tx = r + rnd(a, TANK_W - 2 * r);
-    f->ty = floor_y(i) + r + rnd(a, TANK_H - floor_y(i) - 2 * r);
-    f->tz = rnd(a, 256);
-    if (i == 3 || i == 9) {
-        f->tx = limit(f->x / UNIT + rnd(a, 171) - 85, r, TANK_W - r);
-        if (i == 3)
-            f->ty = f->y / UNIT > r + 65 ? r : TANK_H - r;
+    f->activity = first                                        ? CRUISE
+                  : roll < habits[i].pause                     ? REST
+                  : roll < habits[i].pause + habitat[i].voyage ? VOYAGE
+                  : roll >= 88 && i != 3 && i != 9             ? BURST
+                                                               : CRUISE;
+    f->remaining = f->activity == VOYAGE   ? 15000 + rnd(a, 15001)
+                   : f->activity == CRUISE ? 3000 + rnd(a, 7001)
+                                           : 600 + rnd(a, 1401);
+    if (f->activity == REST) {
+        f->tx = x;
+        f->ty = y;
+        f->tz = f->z / UNIT;
+        return;
     }
+    // Count current occupants twice and incoming swimmers once. Recompute only
+    // on retarget, so crossing a cell boundary cannot trigger a sudden turn.
+    int load[CELLS] = {0};
+    for (int j = 0; j < SPECIES; j++)
+        if (j != i) {
+            FishInstance *g = a->fish + j;
+            int here = cell(g->x / UNIT, g->y / UNIT), there = cell(g->tx, g->ty);
+            load[here] += 2;
+            if (g->remaining > 0 && g->activity != REST && there != here)
+                load[there]++;
+        }
+    static const int space[] = {100, 76, 54, 31, 16, 9, 5, 3, 1};
+    int cumulative[CELLS], total = 0;
+    for (int k = 0; k < CELLS; k++) {
+        int col = k % COLS, row = k / COLS;
+        int dx = abs(col * CW + CW / 2 - x), dy = abs(row * CH + CH / 2 - y);
+        int w = space[limit(load[k], 0, 8)] * habitat[i].layer[row];
+        if (row * CH + CH <= floor_y(i) + f->margin_y)
+            w = 0;
+        if ((i == 2 || i == 4) && (col == 0 || col == COLS - 1))
+            w *= 2;
+        if (f->activity == VOYAGE) {
+            if (dx < CW + CW / 2 || (col != 0 && col != COLS - 1))
+                w = 0;
+            else if (dy < CH)
+                w *= 4;
+        } else {
+            // Local moves are more likely to reach the selected cell before timeout.
+            if (dx < CW)
+                w *= 2;
+            if (col == x / CW && row != y / CH)
+                w *= 2;
+            if (dy < CH)
+                w *= 3;
+            if (i == 1 || i == 9 || i == 3)
+                w = w * 300 / (60 + dx + dy);
+            if ((col * CW + CW / 2 > x) == (f->yaw == 180000))
+                w *= 2;
+        }
+        total += w;
+        cumulative[k] = total;
+    }
+    int pick = rnd(a, total), k = 0;
+    while (pick >= cumulative[k])
+        k++;
+    int col = k % COLS, row = k / COLS;
+    f->tx = col * CW + rnd(a, CW);
+    f->ty = limit(row * CH + rnd(a, CH), floor_y(i) + f->margin_y, TANK_H - f->margin_y);
+    f->tz = rnd(a, 256);
+    if (f->activity == VOYAGE) {
+        // Finish near the far side. Allow slow swimmers enough time to cross.
+        int inset = f->margin_x + 8 + rnd(a, 45);
+        f->tx = col == 0 ? inset : TANK_W - inset;
+        int travel = (abs(x - f->tx) + abs(y - f->ty)) * 1000 / habits[i].speed;
+        f->remaining = limit(travel + 3500, f->remaining, 30000);
+    } else if (i == 1 || i == 3 || i == 9) {
+        int reach_x = i == 1 ? 185 : 85;
+        f->tx = limit(f->tx, x - reach_x, x + reach_x);
+        f->ty = limit(f->ty, y - 155, y + 155);
+    }
+}
+
+// Predict close passes half a second ahead. Split depth first; only near
+// neighbours require vertical steering or braking. Never reverse the heading.
+static int avoid(const Aquarium *a, int i, int *vx, int *vy) {
+    const FishInstance *f = a->fish + i;
+    int depth = 0, lift = 0, brake = 0;
+    for (int j = 0; j < SPECIES; j++)
+        if (j != i) {
+            const FishInstance *g = a->fish + j;
+            int dx = (f->x - g->x) / UNIT, dy = (f->y - g->y) / UNIT;
+            int dz = (f->z - g->z) / UNIT;
+            if (abs(dx) > 220 || abs(dy) > 170 || abs(dz) >= 88)
+                continue;
+            int u = dx + (f->vx - g->vx) / 2, v = dy + (f->vy - g->vy) / 2;
+            int distance = u * u + v * v;
+            if (distance >= 14400)
+                continue;
+            int pressure = (14400 - distance) * (88 - abs(dz)) / 14400;
+            depth += (f->z == g->z ? i < j : f->z < g->z) ? -pressure : pressure;
+            if (distance < 10000 && abs(dz) < 58) {
+                lift += (abs(dy) < 6 ? i < j : dy < 0) ? -pressure : pressure;
+                if (dx * (*vx) < 0 && distance < 6400)
+                    brake = limit(brake + pressure, 0, 80);
+            }
+        }
+    int speed = habits[i].speed;
+    *vy += limit(lift * speed / 120, -speed / 2, speed / 2);
+    *vx = *vx * (160 - brake) / 160;
+    return limit(depth, -90, 90);
 }
 void aquarium_init(Aquarium *a, uint32_t seed) {
     *a = (Aquarium){.camera = {WIDTH * 128, HEIGHT * 128, 0, 0}, .random = seed ? seed : 1};
@@ -54,9 +166,13 @@ void aquarium_init(Aquarium *a, uint32_t seed) {
         f->animation = rnd(a, 60000);
         f->clock = f->animation;
         f->effort = 100;
+        f->scale = habits[i].size * UNIT / habits[i].length;
+        margins(f, i);
+    }
+    for (int i = 0; i < SPECIES; i++) {
+        FishInstance *f = a->fish + i;
         destination(a, i, true);
         f->yaw = f->turn = f->tx > start[i][0] ? 180000 : 0;
-        f->scale = habits[i].size * UNIT / habits[i].length;
     }
 }
 static void pan(int *pos, int *speed, int tilt, int ms, int extent) {
@@ -73,7 +189,10 @@ static int heading(int t, int start, int end) {
         return 1024 - (1024 - u) * (1024 - u) / 312;
     return (u - 96) * 16 / 13;
 }
-static int turn_duration(int i) { return habits[i].turn_ms + (i == 3 || i == 9 ? 0 : 450); }
+static int turn_duration(int i) {
+    int base_ms = habits[i].turn_ms + (i == 3 || i == 9 ? 0 : 450);
+    return base_ms * 120 / 100;
+}
 static int steer(Aquarium *a, int i, int wanted, int ms, bool wall) {
     FishInstance *f = a->fish + i;
     int duration = turn_duration(i);
@@ -140,23 +259,32 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
     }
     for (int i = 0; i < SPECIES; i++) {
         FishInstance *f = &a->fish[i];
-        int x = f->x / UNIT, y = f->y / UNIT, r = f->radius;
+        int x = f->x / UNIT, y = f->y / UNIT;
         f->remaining -= ms;
         if (!f->arc &&
             (f->remaining <= 0 || (f->activity != REST && abs(x - f->tx) + abs(y - f->ty) < 24)))
             destination(a, i, false);
         f->clock += ms;
         int speed = habits[i].speed;
-        int lead = 22 + abs(f->vx) * turn_duration(i) / 2000;
-        bool left = x<r + lead, right = x> TANK_W - r - lead;
-        if (left && f->tx < r + 90)
-            f->tx = r + 100 + rnd(a, 300);
-        if (right && f->tx > TANK_W - r - 90)
-            f->tx = TANK_W - r - 100 - rnd(a, 300);
-        if (y < floor_y(i) + r + 18 && f->ty <= y)
-            f->ty = y + 55;
-        if (y > TANK_H - r - 18 && f->ty >= y)
-            f->ty = y - 55;
+        // Reserve only the approach leg of a turn, not a full half-turn.
+        int gap_x = (x < TANK_W / 2 ? x : TANK_W - x) - f->margin_x;
+        int gap_top = y - floor_y(i) - f->margin_y;
+        int gap_bottom = TANK_H - y - f->margin_y;
+        int lead = 5 + abs(f->vx) * turn_duration(i) / 3200;
+        bool left = x < TANK_W / 2 && gap_x <= lead;
+        bool right = x >= TANK_W / 2 && gap_x <= lead;
+        // Retain the tangential destination. A short local reflection replaces
+        // the old random 100-399 pixel push back toward mid-tank.
+        if (f->activity == VOYAGE && ((left && f->tx <= x) || (right && f->tx >= x)))
+            f->remaining = 0;
+        if (left && f->tx <= x)
+            f->tx = x + 48;
+        if (right && f->tx >= x)
+            f->tx = x - 48;
+        if (gap_top <= 6 && f->ty <= y)
+            f->ty = y + 28;
+        if (gap_bottom <= 6 && f->ty >= y)
+            f->ty = y - 28;
         int dx = f->tx - x, dy = f->ty - y;
         int norm = abs(dx) + abs(dy) + 1;
         int drift = sine_mdeg((int)(f->clock % 7200) * 50);
@@ -170,6 +298,8 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
         else
             pace += pace * drift / 98304;
         int vx = pace * dx / norm, vy = pace * dy / norm;
+        if (f->activity == VOYAGE && abs(dx) > 30)
+            vx = dx > 0 ? limit(vx, pace * 3 / 4, pace) : -limit(-vx, pace * 3 / 4, pace);
         if (i == 3) {
             int jet = sine_mdeg((int)(f->animation % 1000000) * tank_models[i].tail_rate % 1000000 *
                                 360 / 1000);
@@ -179,28 +309,15 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
             vy += drift / 4096;
         else if (f->activity != REST)
             vy += speed * drift / 122880;
-        // Nearby swimmers steer away, including across the viewport boundary.
-        for (int j = 0; j < SPECIES; j++)
-            if (j != i) {
-                int u = x - a->fish[j].x / UNIT, v = y - a->fish[j].y / UNIT;
-                int dist = u * u + v * v;
-                if (dist < 10816) {
-                    int separation = abs(f->z - a->fish[j].z) / UNIT;
-                    int weight = (10816 - dist) * limit(140 - separation, 20, 140) / 30000;
-                    vx += u * weight / 72;
-                    vy += v * weight / 72;
-                    if (dist < 100)
-                        vy += i < j ? -20 : 20;
-                }
-            }
-        if (left)
-            vx = abs(vx) + 6;
-        if (right)
-            vx = -abs(vx) - 6;
-        if (y < floor_y(i) + r + 18)
-            vy = abs(vy) + 5;
-        if (y > TANK_H - r - 18)
-            vy = -abs(vy) - 5;
+        int depth_push = avoid(a, i, &vx, &vy);
+        if (left && vx < 0)
+            vx = limit(-vx, 5, speed);
+        if (right && vx > 0)
+            vx = -limit(vx, 5, speed);
+        if (gap_top <= 6 && vy < 0)
+            vy = 4;
+        if (gap_bottom <= 6 && vy > 0)
+            vy = -4;
         int forward = steer(a, i, vx, ms, left || right);
         int step = 1 + ms * speed / 450;
         bool swimmer = i != 3 && i != 9;
@@ -240,21 +357,25 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
         if (cruising) {
             // Ignore one-pixel/s rounding noise and avoid amplifying it near rest.
             int climb = vy - limit(vy, -1, 1);
-            int target = limit(-climb * 16384 / limit(f->thrust, speed / 2, 2 * speed), -6000, 6000);
+            int target =
+                limit(-climb * 16384 / limit(f->thrust, speed / 2, 2 * speed), -6000, 6000);
             follow_pitch(f, target, ms);
             int lift = -f->pitch * f->thrust / 16384;
             vy = lift + limit(vy - lift, -1, 1);
         }
         f->vy = approach(f->vy, limit(vy, -speed, speed), step);
-        f->x = limit(f->x + f->vx * ms * UNIT / 1000, r * UNIT, (TANK_W - r) * UNIT);
-        f->y = limit(f->y + f->vy * ms * UNIT / 1000, (floor_y(i) + r) * UNIT, (TANK_H - r) * UNIT);
         if (f->arc && i != 3) {
             int along = abs(sine_mdeg(f->yaw));
             int advance = (along * (speed + f->thrust) >> 14) * ms / 4;
             f->z = limit(f->z + f->arc * advance, 0, 255 * UNIT);
         } else
-            f->z = approach(f->z, f->tz * UNIT, ms * 5);
+            f->z = limit(approach(f->z, f->tz * UNIT, ms * 5) + depth_push * ms / 4, 0, 255 * UNIT);
         f->scale = habits[i].size * (224 + f->z / 1024) / habits[i].length;
+        margins(f, i);
+        f->x = limit(f->x + f->vx * ms * UNIT / 1000, f->margin_x * UNIT,
+                     (TANK_W - f->margin_x) * UNIT);
+        f->y = limit(f->y + f->vy * ms * UNIT / 1000, (floor_y(i) + f->margin_y) * UNIT,
+                     (TANK_H - f->margin_y) * UNIT);
         int slope = -limit(f->vy * 16000 / (speed + abs(f->vx)), -5500, 5500);
         if (!cruising)
             follow_pitch(f, i == 3 || i == 9 ? 0 : slope, ms);

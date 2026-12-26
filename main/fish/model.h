@@ -24,7 +24,7 @@ typedef struct {
     const uint16_t *texture;
     int vertices, triangles, opaque;
     int tail_rate, fin_rate, breath_rate; // millihertz
-    enum { SWIM, JELLY, TURTLE, SEAHORSE, VEIL, HALFMOON, FAN_WING } motion;
+    enum { SWIM, JELLY, TURTLE, SEAHORSE, VEIL, HALFMOON, FAN_WING, GURNARD } motion;
 } Fish;
 extern const Fish tank_models[SPECIES];
 extern const Fish models[SPECIES];
