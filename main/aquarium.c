@@ -303,10 +303,13 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
         int x = f->x / UNIT, y = f->y / UNIT;
         f->remaining -= ms;
         if (!f->arc &&
-            (f->remaining <= 0 || (f->activity != REST && abs(x - f->tx) + abs(y - f->ty) < 24)))
+            (f->remaining <= 0 || (f->activity != REST && f->activity != FORAGE && abs(x - f->tx) + abs(y - f->ty) < 24)))
             destination(a, slot, false);
         f->clock += ms;
         int speed = habits[i].speed * f->pace / 100;
+        // Upright swimmers need a short dorsal-fin sprint to keep up with
+        // the faster pellets (up to 17 px/s versus 13 px/s at rest).
+        if (i==9 && f->activity==FORAGE) speed=speed*3/2;
         // Reserve only the approach leg of a turn, not a full half-turn.
         int gap_x = (x < TANK_W / 2 ? x : TANK_W - x) - f->margin_x;
         int gap_top = y - floor_y(i) - f->margin_y;
@@ -327,10 +330,11 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
         if (gap_bottom <= 6 && f->ty >= y)
             f->ty = y - 28;
         int dx = f->tx - x, dy = f->ty - y;
+        bool foraging=f->activity==FORAGE;
         int norm = abs(dx) + abs(dy) + 1;
         int drift = sine_mdeg((int)(f->clock % 7200) * 50);
 
-        int pace = f->activity == REST ? 0 : f->activity == BURST ? speed * 2 : speed;
+        int pace = f->activity == REST ? 0 : (f->activity == BURST || f->activity==FORAGE) ? speed * 2 : speed;
         if (i == 8) {
             int pulse = sine_mdeg((int)(f->animation % 1000000) * tank_models[i].fin_rate %
                                   1000000 * 360 / 1000);
@@ -350,6 +354,13 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
             vy += drift / 4096;
         else if (f->activity != REST)
             vy += speed * drift / 122880;
+        // Brake near food and trim depth with the paired fins. The normal
+        // cruise constraint alone makes slow species circle a sinking target.
+        if (foraging) {
+            int brake=limit((abs(dx)+abs(dy))*256/105,88,256);
+            vx=vx*brake/256;
+            vy=limit(dy*2,-speed,speed);
+        }
         int depth_push = avoid(a, slot, &vx, &vy);
         if (left && vx < 0)
             vx = limit(-vx, 5, speed);
@@ -388,7 +399,7 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
             f->thrust = approach(f->thrust, limit(drive, 0, 2 * speed), accel);
             f->vx = f->thrust * forward / 16384;
             if (i != 9) {
-                int climb = 4 + f->thrust / 2;
+                int climb = (foraging ? speed : 4) + f->thrust / 2;
                 vy = limit(vy, -climb, climb);
             }
         } else
@@ -402,7 +413,8 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
                 limit(-climb * 16384 / limit(f->thrust, speed / 2, 2 * speed), -6000, 6000);
             follow_pitch(f, target, ms);
             int lift = -f->pitch * f->thrust / 16384;
-            vy = lift + limit(vy - lift, -1, 1);
+            int trim=foraging ? speed*2/3 : 1;
+            vy = lift + limit(vy - lift, -trim, trim);
         }
         f->vy = approach(f->vy, limit(vy, -speed, speed), step);
         if (f->arc && i != 3) {
@@ -424,6 +436,7 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
         int intensity = limit((f->thrust + abs(f->vy)) * 85 / speed + abs(f->bend) / 4, 0, 150);
         f->effort = approach(f->effort, 24 + intensity, 1 + ms / 5);
         int tempo = i == 3 ? 100 : 52 + f->effort / 2;
+        if (i==9 && foraging) tempo+=24;
         // Retain sub-millisecond beats instead of truncating each frame.
         int remainder=(int)((f->clock-ms)%100)*tempo%100;
         f->animation+=(ms*tempo+remainder)/100;

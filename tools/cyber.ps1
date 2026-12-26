@@ -14,7 +14,7 @@ if ($LASTEXITCODE) { throw 'CyberFish failed' }
 if ($LASTEXITCODE) {throw 'UI test compile failed'}
 & .\build-host\ui_check.exe
 if ($LASTEXITCODE) {throw 'UI test failed'}
-foreach ($test in @('game_check','check')) {
+foreach ($test in @('game_check','check','forage')) {
  & $Compiler @common "tests/$test.c" -o "build-host/$test.exe"
  if ($LASTEXITCODE) {throw "$test compile failed"}
  & ".\build-host\$test.exe"

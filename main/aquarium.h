@@ -10,7 +10,7 @@ typedef struct {
 typedef struct {
     int x, y, vx, vy;
 } Camera;
-typedef enum { CRUISE, REST, BURST, VOYAGE } Activity;
+typedef enum { CRUISE, REST, BURST, VOYAGE, FORAGE } Activity;
 typedef struct {
     int species, growth, pace;
     uint32_t uid;

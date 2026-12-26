@@ -381,6 +381,8 @@ bool swim(Game *g, Food *all, int ms, MotionInput motion) {
     bool changed = false;
     all->cooldown = clamp(all->cooldown - ms, 0, 3000);
     bool busy[SPECIES] = {0};
+    int mouth_x[SPECIES],mouth_y[SPECIES];
+    bool mouths_ready=false;
     memset(all->jaw,0,sizeof all->jaw);
     memset(all->leveled,0,sizeof all->leveled);
     // Reserve ongoing bites before assigning new targets. Pet indices can change
@@ -440,6 +442,11 @@ bool swim(Game *g, Food *all, int ms, MotionInput motion) {
                 continue;
             }
             food->active=true;
+            if (!mouths_ready) {
+                for (int i=0;i<a->count;i++)
+                    mouth_position(&a->fish[i],0,&mouth_x[i],&mouth_y[i]);
+                mouths_ready=true;
+            }
             int best=INT_MAX, idx=-1;
             for (int i=0;i<a->count;i++) {
                 FishInstance *f=a->fish+i;
@@ -447,7 +454,12 @@ bool swim(Game *g, Food *all, int ms, MotionInput motion) {
                 int dx=f->x/UNIT-z->x,dy=f->y/UNIT-z->y;
                 int d=dx*dx+dy*dy;
                 if (d>300*300) continue;
+                // Let a fish already within bite range eat first, even
+                // when a neighbour's body centre is closer to the grain.
+                int u=mouth_x[i]-z->x,v=mouth_y[i]-z->y;
+                int reach=16+f->scale/12;
                 int cost=d+g->pet[i].full*60;
+                if (u*u+v*v<=reach*reach) cost-=100000;
                 if (cost<best) {
                     best=cost;
                     idx=i;
@@ -456,8 +468,7 @@ bool swim(Game *g, Food *all, int ms, MotionInput motion) {
             if (idx<0) continue;
             FishInstance *f=a->fish+idx;
             busy[idx]=true;
-            int mx,my;
-            mouth_position(f,0,&mx,&my);
+            int mx=mouth_x[idx],my=mouth_y[idx];
             int dx=mx-z->x,dy=my-z->y;
             // The body cannot cross the tank margins. Allow suction toward
             // the bottom when the fish is directly above a settled pellet.
@@ -470,9 +481,12 @@ bool swim(Game *g, Food *all, int ms, MotionInput motion) {
                 f->activity=REST;
                 f->remaining=350;
             } else {
+                // Aim the mouth, particularly for upright seahorses. Let a
+                // sinking grain lead the vertical target by half a second.
+                int lead=z->expires_ms?0:(int)lroundf(z->sink*.5f);
                 f->tx=z->x;
-                f->ty=z->y;
-                f->activity=BURST;
+                f->ty=clamp(z->y+lead+f->y/UNIT-my,0,TANK_H);
+                f->activity=FORAGE;
                 f->remaining=500;
             }
         }
