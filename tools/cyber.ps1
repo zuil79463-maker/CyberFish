@@ -6,9 +6,11 @@ New-Item -ItemType Directory -Force build-host | Out-Null
 & $Python tools/models.py build-host/models.c
 if ($LASTEXITCODE) { throw 'models failed' }
 $common=@('-O2','-std=c11','-Wall','-Wextra','-Werror','-Imain','-Itools','main/aquarium.c','main/viewer.c','main/render/renderer.c','main/game.c','build-host/models.c')
-& $Compiler @common tools/cyber.c -mwindows -lgdi32 -static -o build-host/CyberFish.exe
+& $Compiler @common -DCYBERFISH_TEST tools/cyber.c -mwindows -lgdi32 -lmsimg32 -static -o build-host/CyberFishTest.exe
+if ($LASTEXITCODE) { throw 'CyberFishTest failed' }
+& $Compiler @common tools/cyber.c -mwindows -lgdi32 -lmsimg32 -static -o build-host/CyberFish.exe
 if ($LASTEXITCODE) { throw 'CyberFish failed' }
-& $Compiler @common tests/ui_check.c -lgdi32 -o build-host/ui_check.exe
+& $Compiler @common tests/ui_check.c -lgdi32 -lmsimg32 -o build-host/ui_check.exe
 if ($LASTEXITCODE) {throw 'UI test compile failed'}
 & .\build-host\ui_check.exe
 if ($LASTEXITCODE) {throw 'UI test failed'}

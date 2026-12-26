@@ -39,7 +39,8 @@ static int phase(uint32_t ms, int rate) { return (uint64_t)ms * rate * 1024 / 10
 typedef struct {
     const Fish *fish;
     int angle, brightness, cx, cy, scale, pitch, depth_base, vertex, face;
-    int bend, lead, trail, effort;
+    int bend, lead, trail, effort, jaw, species;
+    bool swimming;
     uint32_t time, visible, clock;
 } Draw;
 // Integrate rotated 16-pixel spine segments once per turning animal. The
@@ -65,6 +66,21 @@ static void curve_spine(Joint *joint, const Draw *draw, int wave, int amplitude)
         }
     }
 }
+// Mouth anchors in source mesh pixels. The jellyfish draws food under its bell.
+static const int8_t mouth[SPECIES][2] = {
+    {-125,8},{-115,5},{-105,8},{0,32},{-113,6},{-121,15},{-118,-6},
+    {-122,6},{-127,-2},{-83,-49},{-100,6},{-113,0},{-126,16}
+};
+void mouth_position(const FishInstance *f, int jaw, int *x, int *y) {
+    int k=f->species;
+    int forward=mouth[k][0]-(k==3?0:jaw*12/256);
+    int vertical=mouth[k][1]+(k==3?10:4)*jaw/256;
+    int pitch=f->pitch;
+    int px=forward-(vertical*pitch/16384)-(forward*pitch/16384)*pitch/32768;
+    int py=vertical+forward*pitch/16384;
+    *x=(f->x+(px*f->scale*sine_mdeg(f->yaw+90000)/16384))/UNIT;
+    *y=(f->y+py*f->scale)/UNIT;
+}
 static void project(const Draw *draw) {
     const Fish *fish = draw->fish;
     int angle = draw->angle, brightness = draw->brightness;
@@ -78,10 +94,13 @@ static void project(const Draw *draw) {
     int swim = sn(phase(ms, 135)) * 440 >> 14;
     pitch += draw->pitch;
     Joint spine[21];
-    bool curved = draw->scale != UNIT && fish->motion != JELLY && fish->motion != TURTLE &&
+    bool curved = (draw->swimming || draw->scale != UNIT) && fish->motion != JELLY && fish->motion != TURTLE &&
                   fish->motion != SEAHORSE;
+    // Fade the showcase spine into the resting tail stroke at the same phase.
+    int weight = draw->swimming ? min(256, draw->effort * 256 / 152) : 256;
+    int idle = curved ? 256 - weight : 256;
     if (curved) {
-        int stroke = min(38, draw->effort / 4);
+        int stroke = draw->swimming ? 38 : min(38, draw->effort / 4);
         if (fish->motion == FAN_WING || fish->motion == GURNARD)
             stroke = stroke * 2 / 3;
         if (fish->motion == HALFMOON)
@@ -89,12 +108,32 @@ static void project(const Draw *draw) {
         int follow = min(256, 2 * (abs(draw->lead) + abs(draw->trail)));
         curve_spine(spine + 10, draw, wave, stroke * (256 - follow) / 256);
         // No extra vertical oscillator during forward travel.
-        bob = bob * max(0, 100 - draw->effort) / 150;
-        pitch = draw->pitch + (pitch - draw->pitch) / 4;
+        if (draw->swimming) {
+            bob = bob * idle / 256;
+            pitch = draw->pitch + (pitch - draw->pitch) * (256 - 3 * weight / 4) / 256;
+        } else {
+            bob = bob * max(0, 100 - draw->effort) / 150;
+            pitch = draw->pitch + (pitch - draw->pitch) / 4;
+        }
     }
     for (int i = 0; i < fish->vertices; i++) {
         const Vertex *v = fish->points + i;
         int x = v->x, y = v->y, z = v->z, side = z < 0 ? -1 : 1;
+        if (draw->jaw) {
+            // Extend the snout and separate the two lips, tapering behind the jaw.
+            int k=draw->species, open=draw->jaw;
+            if (fish->motion==JELLY) {
+                y+=open*10/16;
+                x-=x*open/4096;
+            } else {
+                int reach=max(0,min(512,512+mouth[k][0]*16-x));
+                int gape=open*reach/512;
+                int lip=max(-16,min(16,y-mouth[k][1]*16));
+                x-=gape*9/16;
+                y+=gape*(lip+6)/32;
+                z+=z*gape/2048;
+            }
+        }
         int beat = wave - (x + 528) / 12;
         int nx = v->nx, ny = v->ny, nz = v->nz;
         switch (fish->motion) {
@@ -176,16 +215,17 @@ static void project(const Draw *draw) {
                 z += reach * sn(ripple) >> 12;
                 y += reach * cs(ripple) >> 14;
             }
-            if (!curved) {
-                z += (v->bend * sn(beat) * amplitude) >> 18;
-                x -= (v->bend * (16384 - cs(beat * 2)) * ((amplitude + 2) / 10)) >> 18;
-                nx -= ((v->nz * v->bend * sn(beat)) >> 24);
+            if (idle) {
+                z += (v->bend * sn(beat) * amplitude >> 18) * idle / 256;
+                x -= (v->bend * (16384 - cs(beat * 2)) * ((amplitude + 2) / 10) >> 18) * idle / 256;
+                nx -= ((v->nz * v->bend * sn(beat)) >> 24) * idle / 256;
             }
             z += side * ((v->gill * breathe + v->flap * sn(flap) * 10) >> 18);
             x -= (v->flap * sn(flap) * 5) >> 18;
             y += (v->flap * cs(flap) * 4) >> 18;
         }
         if (curved) {
+            int ox = x, oz = z, onx = nx, onz = nz;
             int idx = max(-10, min(9, x >> 8)), t = x - idx * 256;
             const Joint *l = spine + 10 + idx, *r = l + 1;
             int s = l->s + (((r->s - l->s) * t) >> 8);
@@ -197,6 +237,12 @@ static void project(const Draw *draw) {
             int normal_x = (nx * c - nz * s) >> 14;
             nz = (nx * s + nz * c) >> 14;
             nx = normal_x;
+            if (idle) {
+                x = ox + (x - ox) * weight / 256;
+                z = oz + (z - oz) * weight / 256;
+                nx = onx + (nx - onx) * weight / 256;
+                nz = onz + (nz - onz) * weight / 256;
+            }
         }
         if (draw->bend && fish->motion != JELLY) {
             // Bank toward the turn without bending a turtle shell or upright seahorse.
@@ -243,6 +289,12 @@ static void project(const Draw *draw) {
             light = 256;
         else if (v->v >= FIN_ROW)
             light = 237 + (lz < 0 ? -lz : lz) / 7;
+        if (draw->jaw && fish->motion!=JELLY) {
+            int lip_x=v->x-mouth[draw->species][0]*16;
+            int lip_y=abs(v->y-mouth[draw->species][1]*16);
+            if (lip_x>=0 && lip_x<224 && lip_y<128)
+                light-=light*draw->jaw*(128-lip_y)/40960;
+        }
         p->light = min(256, light) * brightness >> 8;
     }
 }
@@ -410,6 +462,9 @@ static void scene(Draw *list, int count, bool tank, WriteBand write) {
 }
 
 void render_aquarium(const Aquarium *tank, WriteBand write) {
+    render_feeding(tank,NULL,write);
+}
+void render_feeding(const Aquarium *tank, const int *jaw, WriteBand write) {
     Draw list[SPECIES];
     int count = 0;
     for (int i = 0; i < tank->count; i++) {
@@ -423,7 +478,11 @@ void render_aquarium(const Aquarium *tank, WriteBand write) {
             list[n] = list[n - 1];
             n--;
         }
+        int open=jaw ? jaw[i] : 0;
+        if (open && f->species!=3)
+            x-=3*open*f->scale/4096*sine_mdeg(f->yaw+90000)/16384;
         list[n] = (Draw){.fish = tank_models + f->species,
+                         .species = f->species, .jaw = open,
                          .cx = x,
                          .cy = y,
                          .time = f->animation,
@@ -442,6 +501,17 @@ void render_aquarium(const Aquarium *tank, WriteBand write) {
     for (int n = 0; n < count; n++)
         list[n].depth_base = 1024 + 2048 * n;
     scene(list, count, true, write);
+}
+
+// Use the detailed showcase mesh with the aquarium spine and fin animation.
+void render_swimmer(const FishInstance *pose, WriteBand write) {
+    Draw one = {.fish = models + pose->species, .swimming = true,
+                .angle = pose->yaw, .time = pose->animation, .clock = pose->clock,
+                .bend = pose->bend, .lead = pose->lead, .trail = pose->trail,
+                .effort = pose->effort, .pitch = pose->pitch,
+                .brightness = 256, .scale = UNIT, .cx = WIDTH * 8,
+                .cy = HEIGHT * 8, .depth_base = 4096};
+    scene(&one, 1, false, write);
 }
 
 void render_fish(int species, int angle, uint32_t ms, int brightness, WriteBand write) {

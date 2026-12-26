@@ -1,4 +1,4 @@
-idf_component_register(SRCS "app_main.c" "aquarium.c" "viewer.c" "render/renderer.c"
+idf_component_register(SRCS "game.c" "app_main.c" "aquarium.c" "viewer.c" "render/renderer.c"
                             "drivers/display.c" "drivers/motion.c"
                        INCLUDE_DIRS "."
                        PRIV_REQUIRES driver esp_timer nvs_flash)

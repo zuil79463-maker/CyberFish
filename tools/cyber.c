@@ -5,23 +5,46 @@
 #include <windowsx.h>
 #include <time.h>
 #include <stdlib.h>
+#include <math.h>
 #include "saves.h"
+#include "bait_model.h"
 #include "render/renderer.h"
 static Game g;
-static bool swapping;
+static bool swapping, from_gallery;
+static int swipe_y, slide;
+static bool dragged;
+static uint32_t gallery_time;
 static Food food;
 static const WCHAR *species[] = {L"蓝吊鱼",   L"小丑鱼", L"黄吊鱼", L"水母", L"绿吊鱼",
                                  L"斑马异型", L"斗鱼",   L"飞角鱼", L"海龟", L"海马",
                                  L"金鱼",     L"狮子鱼", L"蝶鱼"};
 static const WCHAR *traits[] = {L"活泼", L"温和", L"胆小", L"好奇", L"独立"};
 static const WCHAR *diet[] = {L"普通", L"营养", L"健康"};
-enum { TANK, LIST, SHOP, BOXPAGE, PAIR, PROFILE, MODEL, RENAME };
-static int page, selected, first = -1, meal, angle, down, dx, base;
+enum { TANK, GALLERY, SHOP, BOXPAGE, PAIR, PROFILE, MODEL, RENAME, BAIT };
+static int page, selected, meal, angle, down, dx, base;
+enum { SHEET_H = 640, SHEET_MS = 300 };
+static int sheet_height, sheet_start, sheet_left, sheet_duration, pressed_button;
+static bool sheet_visible(void) {
+    return sheet_left || (page == PROFILE && sheet_height < SHEET_H) ||
+           (page == GALLERY && sheet_height > 0);
+}
+enum { ZOOM_MS = 400 };
+static int zoom_ms, return_angle;
+static bool transitioning;
+static float zoom_fraction(void) {
+    float u = (float)zoom_ms / ZOOM_MS;
+    return u*u*(3.f - 2.f*u);
+}
+
+static struct {
+    int slot[2], drag, x, y, start_y, scroll, start_scroll;
+} pairing;
 static bool menu = true, testing;
 static int64_t offset;
 static uint64_t now, hide, until, last, save_at;
 static WCHAR note[96], editing[17];
-static DWORD image[HEIGHT][WIDTH];
+static DWORD image[HEIGHT][WIDTH], preview_mesh[HEIGHT][WIDTH];
+static DWORD (*render_target)[WIDTH] = image;
 static HDC screen;
 static HFONT normal, title, small;
 static const COLORREF white = RGB(234, 246, 255), muted = RGB(153, 184, 205),
@@ -34,7 +57,7 @@ static int count;
 static void band(int x, int y, int w, int h, const uint8_t *b) {
     for (int j = 0; j < h; j++)
         for (int i = 0; i < w; i++, b += 3)
-            image[y + j][x + i] = (b[0] << 16) | (b[1] << 8) | b[2];
+            render_target[y + j][x + i] = (b[0] << 16) | (b[1] << 8) | b[2];
 }
 static void notice(const char *s) {
     MultiByteToWideChar(CP_UTF8, 0, s, -1, note, 96);
@@ -45,8 +68,155 @@ static void save(void) {
         notice("保存失败，请检查磁盘权限");
     save_at = now + 300000;
 }
+static int product, bait;
+static bool stage_page(int p) { return p == GALLERY || p == SHOP || p == BAIT; }
+static int stage_species(void) { return page == SHOP ? product : g.pet[selected].species; }
+enum { PAGE_STEP = 600 };
+static int slide_start, slide_left, slide_duration, drag_origin;
+static int stage_count(void) {
+    return page==BAIT ? 3 : page==SHOP ? SPECIES : g.tank.count;
+}
+static int *stage_index(void) {
+    return page==BAIT ? &bait : page==SHOP ? &product : &selected;
+}
+static int adjacent(int direction) {
+    int n=stage_count();
+    return (*stage_index()+n+direction)%n;
+}
+static void settle_slide(void) {
+    slide_start=slide;
+    slide_left=slide_duration=slide ? 150+abs(slide)*180/PAGE_STEP : 0;
+}
+static void advance_slide(int ms) {
+    if (!slide_left) return;
+    slide_left=max(0,slide_left-ms);
+    float t=(float)slide_left/slide_duration;
+    // Ease away from the release velocity, reaching rest at the pedestal centre.
+    slide=(int)lroundf(slide_start*t*t*(2.f-t));
+}
+static void flip(int direction) {
+    if (stage_count()<2) return;
+    // Rebase both models without changing either screen position at release.
+    *stage_index()=adjacent(direction);
+    slide=max(-PAGE_STEP,min(PAGE_STEP,slide+direction*PAGE_STEP));
+    settle_slide();
+}
+static void gallery_band(int x,int y,int w,int h,const uint8_t *rgb) {
+    // The standalone viewer writes a caption after its 3D pass.
+    if (x == 136 && w == 208 && y >= 282) return;
+    band(x,y,w,h,rgb);
+}
+enum { HOLD_MS = 450, FADE_MS = 550, SWIM_MS = 8400, RETURN_MS = 1200 };
+static struct {
+    uint64_t pressed;
+    int fade, elapsed;
+    bool active, consumed;
+    float amount, x, y, zoom;
+    int start;
+} demo;
+// Carry the extra tail beats through the return and subsequent gallery frames.
+static uint32_t stage_offset;
+
+static int shortest_turn(int delta) {
+    return (delta % 360000 + 540000) % 360000 - 180000;
+}
+
+// A single press starts at most one routine, even if held past the return.
+static void trigger_swim(uint64_t tick) {
+    if (!down || dragged || demo.consumed || tick - demo.pressed < HOLD_MS)
+        return;
+    demo.consumed = true;
+    demo.start = angle;
+    demo.elapsed = 0;
+    demo.active = true;
+}
+
+// This isolated animation never moves the saved aquarium pet or changes its stats.
+static void model_frame(int ms) {
+    trigger_swim(now);
+    if (demo.active) {
+        demo.elapsed = min(SWIM_MS + RETURN_MS, demo.elapsed + ms);
+        demo.active = demo.elapsed < SWIM_MS + RETURN_MS;
+    }
+    bool returning = demo.elapsed > SWIM_MS;
+    demo.fade = returning ? SWIM_MS + RETURN_MS - demo.elapsed : min(FADE_MS, demo.elapsed);
+    if (!demo.fade) {
+        if (demo.amount > 0.f)
+            angle = demo.start;
+        else if (!down || demo.consumed)
+            angle = (angle + ms * 15) % 360000;
+        demo.amount = 0;
+        render_fish(stage_species(), angle, (uint32_t)now + stage_offset, 256, gallery_band);
+        return;
+    }
+    float u = (float)demo.fade / (returning ? RETURN_MS : FADE_MS);
+    float blend = u*u*(3.f-2.f*u);
+    demo.amount = blend;
+    stage_offset += (uint32_t)lroundf(ms * blend * .85f);
+    // Keep the tangent velocity across the last lap, then coast to a stop.
+    float path_ms = returning ? SWIM_MS + RETURN_MS * (1.f-u*u*u*u*u) / 5.f : demo.elapsed;
+    float t = path_ms * (12.5663706f / SWIM_MS);
+    float s = sinf(t), c = cosf(t);
+    int heading = (int)(atan2f(.36f*s, c) * 57295.78f);
+    // Anchor both ends at the exact lap boundary, even if a frame skips it.
+    int delta = shortest_turn(-demo.start) + heading;
+    angle = demo.start + (int)(blend * delta);
+    if (returning)
+        angle -= (int)(15.f * demo.fade * (1.f-blend)*(1.f-blend));
+    demo.x = -269.f * s * blend;
+    demo.y = (49.f + 108.f * sinf(1.5f*t)) * blend;
+    demo.zoom = 1.f + blend * (-.53f + .052f*c);
+    int turn = (int)(blend * 130.f / (1.f + 12.f*c*c));
+    FishInstance pose = {.species = stage_species(), .yaw = angle,
+        .animation = (uint32_t)now + stage_offset, .clock = (uint32_t)now,
+        .effort = (int)lroundf(152.f * blend), .lead = turn, .trail = turn, .bend = turn,
+        .pitch = (int)(-4700.f * cosf(1.5f*t) * blend)};
+    render_swimmer(&pose, band);
+}
+
+enum { PREVIEW_MS = 500 };
+static const int magnification[SPECIES] = {150,160,143,102,147,152,123,120,125,100,115,113,135};
+static struct {
+    bool active, tank_menu;
+    uint64_t start;
+    float stage;
+    int x, y, scale, yaw, stage_yaw;
+} preview;
+
+static void focus_pet(void) {
+    const FishInstance *f = &g.tank.fish[selected];
+    g.tank.camera = (Camera){
+        .x = max(0,min(f->x-WIDTH*UNIT/2,(TANK_W-WIDTH)*UNIT)),
+        .y = max(0,min(f->y-HEIGHT*UNIT/2,(TANK_H-HEIGHT)*UNIT))};
+}
+
 static void show(int p) {
-    if (page == MODEL || p == MODEL) {
+    preview.active = false;
+    slide=slide_left=0;
+    sheet_left = 0;
+    sheet_height = p == PROFILE ? SHEET_H : 0;
+    bool entering = p == MODEL && page == GALLERY;
+    bool leaving = page == MODEL && p == GALLERY;
+    if (leaving && !transitioning)
+        return_angle = angle;
+    if (!entering && !leaving)
+        zoom_ms = p == MODEL ? ZOOM_MS : 0;
+    transitioning = (entering && zoom_ms < ZOOM_MS) || (leaving && zoom_ms > 0);
+    if (p == MODEL || page == MODEL)
+        memset(&demo, 0, sizeof demo);
+    if (p == TANK)
+        from_gallery = false;
+    if (p == GALLERY) {
+        from_gallery = true;
+        selected = min(selected,g.tank.count-1);
+    }
+    if (stage_page(p) && !leaving) {
+        slide = 0;
+        gallery_time = 0;
+    }
+    // Keep the current mesh behind the moving profile, including the first paint.
+    bool same_stage = (page == GALLERY && p == PROFILE) || (page == PROFILE && p == GALLERY);
+    if (!transitioning && !same_stage && (page == MODEL || p == MODEL || stage_page(page) || stage_page(p))) {
         memset(image, 0, sizeof image);
         reset_damage();
     }
@@ -55,8 +225,95 @@ static void show(int p) {
     hide = now + 5000;
     count = 0;
     down = 0;
-    if (p == PAIR)
-        first = -1;
+    if (p == PAIR) {
+        pairing.slot[0]=pairing.slot[1]=pairing.drag=-1;
+        pairing.scroll=0;
+        until=0;
+    }
+}
+// The same offset drives direct dragging, completion and short-swipe recovery.
+static void settle_sheet(int target) {
+    int start = sheet_height, time_before = gallery_time;
+    if (page != target) {
+        show(target);
+        gallery_time = time_before;
+    }
+    slide = 0;
+    sheet_start = sheet_height = start;
+    int distance = abs((target == PROFILE ? SHEET_H : 0) - start);
+    sheet_left = sheet_duration = distance ? 100 + (SHEET_MS-100)*distance/SHEET_H : 0;
+}
+static void update_sheet(int ms) {
+    if (!sheet_left) return;
+    sheet_left = max(0, sheet_left-ms);
+    float t = (float)sheet_left / sheet_duration;
+    int end = page == PROFILE ? SHEET_H : 0;
+    sheet_height = end + (int)lroundf((sheet_start-end)*t*t*(3.f-2.f*t));
+}
+// Keep rendering the live mesh as it travels between the two layouts.
+static void update_zoom(int ms) {
+    zoom_ms = page == MODEL ? min(ZOOM_MS, zoom_ms + ms) : max(0, zoom_ms - ms);
+    float z = zoom_fraction();
+    int yaw = sine_mdeg(gallery_time * 30) * 22000 / 16384;
+    angle = yaw + (int)(z * shortest_turn(return_angle - yaw));
+    render_fish(stage_species(), angle, (uint32_t)now + stage_offset, 256, gallery_band);
+    transitioning = zoom_ms != (page == MODEL ? ZOOM_MS : 0);
+}
+static void start_preview(int destination) {
+    bool entering = destination == GALLERY;
+    preview.tank_menu = entering && menu;
+    show(destination);
+    if (!entering) {
+        focus_pet();
+        menu = false;
+    }
+    preview.active = true;
+    preview.start = now = GetTickCount64();
+    const FishInstance *f = &g.tank.fish[selected];
+    preview.yaw = f->yaw;
+    preview.stage_yaw = preview.yaw + shortest_turn(sine_mdeg(gallery_time*30)*22000/16384-preview.yaw);
+    if (entering) stage_offset = f->animation - (uint32_t)now;
+}
+
+// Render the aquarium without the subject. Only the separate live mesh travels.
+static void update_preview(int ms) {
+    if (page == TANK) focus_pet();
+    if (now-preview.start >= PREVIEW_MS) {
+        preview.active = false;
+        memset(image,0,sizeof image);
+        reset_damage();
+        return;
+    }
+    Aquarium background = g.tank;
+    background.fish[selected] = background.fish[--background.count];
+    memset(image,0,sizeof image);
+    reset_damage();
+    render_aquarium(&background,band);
+    const FishInstance *f = &g.tank.fish[selected];
+    float t = (float)(now-preview.start)/PREVIEW_MS;
+    float u = t*t*(3.f-2.f*t);
+    if (page == TANK) u = 1.f-u;
+    preview.stage = u;
+    preview.x = (int)lroundf((1.f-u)*2*(f->x-g.tank.camera.x)/UNIT + u*480);
+    preview.y = (int)lroundf((1.f-u)*2*(f->y-g.tank.camera.y)/UNIT + u*210);
+    preview.scale = (int)lroundf((1.f-u)*200*f->scale/UNIT + u*magnification[f->species]);
+    gallery_time = (gallery_time+ms)%12000;
+    int yaw = sine_mdeg(gallery_time*30)*22000/16384;
+    preview.yaw += shortest_turn(f->yaw-preview.yaw);
+    FishInstance pose = *f;
+    preview.stage_yaw += shortest_turn(yaw-preview.stage_yaw);
+    pose.yaw = preview.yaw + (int)lroundf(u*(preview.stage_yaw-preview.yaw));
+    pose.animation = (uint32_t)now + stage_offset;
+    pose.effort = (int)lroundf((1.f-u)*min(152,f->effort));
+    pose.pitch = (int)lroundf((1.f-u)*f->pitch);
+    pose.bend = (int)lroundf((1.f-u)*f->bend);
+    pose.lead = (int)lroundf((1.f-u)*f->lead);
+    pose.trail = (int)lroundf((1.f-u)*f->trail);
+    memset(preview_mesh,0,sizeof preview_mesh);
+    reset_damage();
+    render_target = preview_mesh;
+    render_swimmer(&pose,band);
+    render_target = image;
 }
 static void frame(HWND w) {
     now = GetTickCount64();
@@ -72,14 +329,42 @@ static void frame(HWND w) {
         dirty = true;
     if (dirty || now >= save_at)
         save();
-    if (page == TANK) {
+    if (preview.active) {
+        update_preview(ms);
+        if (preview.active) {
+            InvalidateRect(w,NULL,FALSE);
+            return;
+        }
+    }
+    update_sheet(ms);
+    if (transitioning) {
+        update_zoom(ms);
+    } else if (page == TANK) {
         if (now >= hide)
             menu = false;
-        render_aquarium(&g.tank, band);
+        render_feeding(&g.tank,food.jaw,band);
+    } else if (stage_page(page) || sheet_visible()) {
+        gallery_time = (gallery_time + ms) % 12000;
+        if (!down) advance_slide(ms);
+        int yaw = sine_mdeg(gallery_time * 30) * 22000 / 16384;
+        if (page != BAIT) {
+            uint32_t tick=(uint32_t)now+stage_offset;
+            if (slide && stage_count()>1) {
+                int other=adjacent(slide<0 ? 1 : -1);
+                int kind=page==SHOP ? other : g.pet[other].species;
+                // The renderer tracks dirty tiles for one target at a time.
+                memset(preview_mesh,0,sizeof preview_mesh);
+                reset_damage();
+                render_target=preview_mesh;
+                render_fish(kind,yaw,tick,256,gallery_band);
+                render_target=image;
+                memset(image,0,sizeof image);
+                reset_damage();
+            }
+            render_fish(stage_species(),yaw,tick,256,gallery_band);
+        }
     } else if (page == MODEL) {
-        if (!down)
-            angle = (angle + ms * 15) % 360000;
-        render_fish(g.pet[selected].species, angle, (uint32_t)now, 256, band);
+        model_frame(ms);
     }
     InvalidateRect(w, NULL, FALSE);
 }
@@ -112,10 +397,228 @@ static void button(int x, int y, int width, int id, const WCHAR *s, bool active)
     label(x, y, width, 54, normal, active ? navy : white, true, L"%ls", s);
 }
 static const WCHAR *name(Pet *p) { return p->name[0] ? (WCHAR *)p->name : species[p->species]; }
-static void draw(void) {
+static void paint_mesh(DWORD pixels[][960], int H, DWORD mesh[][WIDTH], int center_x,
+                       int center_y, int scale, int extent, bool shadow) {
+    enum { W = 960 };
+    for (int y = 0; y < H; y++) {
+        int sy = HEIGHT/2 + (y-center_y)*100/scale;
+        if ((unsigned)sy >= HEIGHT) continue;
+        int cx = center_x;
+        for (int x = max(0,cx-extent); x < min(W,cx+extent); x++) {
+            int sx = WIDTH/2 + (x-cx)*100/scale;
+            if ((unsigned)sx < WIDTH && mesh[sy][sx])
+                pixels[y][x] = shadow ? 0x020610 : mesh[sy][sx];
+        }
+    }
+}
+// Attenuate both models at the sides while keeping the pedestal stationary.
+static void stage_model(DWORD pixels[][960],DWORD backdrop[][960],int height,
+                        int index,int shift,DWORD mesh[][WIDTH]) {
+    float u=fabsf((float)shift)/PAGE_STEP;
+    float fade=u*u*(3.f-2.f*u);
+    // The models slow and recede near the sides, clear of the navigation controls.
+    int cx=480+(int)lroundf(shift*(1.f-.42f*u));
+    int extent=(int)lroundf(300.f-138.f*u);
+    if (fade>=1.f) return;
+    if (page==BAIT) {
+        extent=112;
+        draw_bait_model(pixels,cx,index,gallery_time);
+    }
+    else {
+        int kind=page==SHOP ? index : g.pet[index].species;
+        int size=(int)lroundf(magnification[kind]*(1.f-.55f*fade));
+        paint_mesh(pixels,height,mesh,cx,142,size,extent,
+                   page==SHOP && !species_unlocked(&g,index));
+    }
+    unsigned alpha=(unsigned)lroundf(256.f*fade);
+    if (!alpha) return;
+    int left_edge=max(0,cx-extent), right_edge=min(960,cx+extent);
+    for (int y=0;y<height;y++)
+        for (int x=left_edge;x<right_edge;x++) {
+            DWORD src=pixels[y][x], bg=backdrop[y][x];
+            if (src==bg) continue;
+            DWORD rb=((src&0xff00ff)*(256-alpha)+(bg&0xff00ff)*alpha)>>8;
+            DWORD green=((src&0xff00)*(256-alpha)+(bg&0xff00)*alpha)>>8;
+            pixels[y][x]=(rb&0xff00ff)|(green&0xff00);
+        }
+}
+static void pedestal(int shift) {
+    enum { W = 960 };
+    float z = zoom_fraction();
+    const int H = 338 + (int)lroundf(302.f*z);
+    const float zoom_factor = 1.f + .8f*z;
+    static DWORD backdrop[640][W], pixels[640][W];
+    static int cached_height;
+    if (cached_height != H) {
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                float local_y = (y - H/2) / zoom_factor + 169.f;
+                float dx = (x - 480) / (460.f + 160.f*z);
+                float dy = (local_y - 185) / 215.f;
+                float glow = max(0.f, 1.f - dx * dx - dy * dy);
+                glow *= glow;
+                float u = (x - 480) / (213.f * zoom_factor), v = (local_y - 279) / 29.f;
+                float r = u*u + v*v;
+                int c = 7 + (int)(6*glow), b = 27 + (int)(54*glow), a = 16 + (int)(48*glow);
+                if (r < 1.6f) {
+                    float halo = (1.6f-r)*.625f;
+                    a += (int)(26*halo);
+                    b += (int)(25*halo);
+                }
+                if (r <= 1.f) {
+                    c = 12; a = 45 + (int)(42*r); b = 62 + (int)(42*r);
+                }
+                if (fabsf(r-1.f)<.036f) { c=79; a=209; b=199; }
+                if (fabsf(r-.77f)<.025f) { c=28; a=122; b=139; }
+                pixels[y][x] = backdrop[y][x] = (c<<16)|(a<<8)|b;
+            }
+        }
+        cached_height = H;
+    }
+    float fade = page == MODEL ? demo.amount : 0.f;
+    if (fade == 0.f)
+        memcpy(pixels, backdrop, H * sizeof pixels[0]);
+    else if (fade >= 1.f)
+        memset(pixels, 0, H * sizeof pixels[0]);
+    else {
+        unsigned gain = (unsigned)((1.f - fade) * 256.f);
+        for (int y=0; y<H; ++y)
+            for (int x=0; x<W; ++x) {
+                DWORD c = backdrop[y][x];
+                pixels[y][x] = ((((c & 0xff00ff) * gain) >> 8) & 0xff00ff)
+                             | ((((c & 0x00ff00) * gain) >> 8) & 0x00ff00);
+            }
+    }
+    // Fixed magnification per species keeps the body steady during tail strokes.
+    int scale = (int)(magnification[stage_species()] * zoom_factor);
+    int center_y = 142 + (int)lroundf(129.f*z);
+    if (fade > 0.f) {
+        scale = (int)(scale * demo.zoom);
+        center_y += (int)demo.y;
+        shift += (int)demo.x;
+    }
+    int extent = z > 0.f ? W/2 : 310;
+    bool shadow = page == SHOP && !species_unlocked(&g, product);
+    if (stage_page(page) && shift && !preview.active && !transitioning) {
+        int dir=shift<0 ? 1 : -1;
+        stage_model(pixels,backdrop,H,*stage_index(),shift,image);
+        if (stage_count()>1)
+            stage_model(pixels,backdrop,H,adjacent(dir),shift+dir*PAGE_STEP,preview_mesh);
+    } else if (page == BAIT)
+        draw_bait_model(pixels,W/2+shift,bait,gallery_time);
+    else if (!preview.active)
+        paint_mesh(pixels,H,image,W/2+shift,center_y,scale,extent,shadow);
+    BITMAPINFO bi = {.bmiHeader = {.biSize=sizeof(BITMAPINFOHEADER),.biWidth=W,
+        .biHeight=-H,.biPlanes=1,.biBitCount=32}};
+    SetDIBitsToDevice(screen,0,(int)lroundf(68.f*(1.f-z)),W,H,0,0,0,H,pixels,&bi,DIB_RGB_COLORS);
+}
+static void shop(void) {
+    bool known = species_unlocked(&g, product);
+    int unlocked = 0;
+    for (int i = 0; i < SPECIES; i++)
+        unlocked += species_unlocked(&g, i);
+    rect(0, 0, 960, 640, RGB(7,16,27), 0);
+    pedestal(slide);
+    label(36, 14, 300, 52, title, white, false, L"水族商店");
+    label(320, 17, 320, 46, normal, mint, true, L"%02d   /   %02d", product+1, SPECIES);
+    label(622, 17, 170, 46, normal, RGB(255,205,104), true, L"%d 金币", g.coins);
+    button(798, 16, 126, 1, L"返回", false);
+    button(42, 191, 58, 13, L"〈", false);
+    button(860, 191, 58, 14, L"〉", false);
+    label(290, 380, 380, 29, small, muted, true, L"左右滑动切换品种");
+    label(42, 454, 350, 50, title, white, false, L"%ls", species[product]);
+    label(42, 511, 540, 32, small, known ? mint : muted, false,
+          known ? L"已拥有    ·    已解锁 %d / %d 种" : L"获得后显示原色    ·    已解锁 %d / %d 种",
+          unlocked, SPECIES);
+    WCHAR text[60];
+    swprintf(text, 60, known ? L"再买一只   ·   %d 金币" : L"购买幼体   ·   %d 金币", PRICE);
+    button(632, 474, 286, 16, text, true);
+}
+
+enum { PORTIONS_PER_BOX = 10 };
+static const int bait_boxes[] = {1,10};
+static void bait_options(void) {
+    const WCHAR *effect[] = {L"饱食 +15    经验 +5", L"饱食 +20    经验 +10",
+                             L"饱食 +10    健康 +15    经验 +5"};
+    rect(0,0,960,640,RGB(7,16,27),0);
+    pedestal(slide);
+    label(36,14,300,52,title,white,false,L"鱼饵");
+    label(320,17,320,46,normal,mint,true,L"%02d   /   03",bait+1);
+    label(622,17,170,46,normal,RGB(255,205,104),true,L"%d 金币",g.coins);
+    button(798,16,126,1,L"返回",false);
+    button(42,191,58,13,L"〈",false);
+    button(860,191,58,14,L"〉",false);
+    label(240,380,480,29,small,muted,true,L"左右滑动切换鱼饵");
+    label(42,424,240,50,title,bait_color[bait],false,L"%ls鱼饵",diet[bait]);
+    label(42,482,525,36,small,muted,false,L"%ls",effect[bait]);
+    label(42,543,350,54,normal,white,false,L"库存   %d 份",g.stock[bait]);
+    bool equipped=meal==bait && g.stock[bait]>0;
+    if (g.stock[bait])
+        button(236,543,200,23,equipped?L"使用中":L"切换使用",equipped);
+    else
+        label(236,543,340,54,small,muted,false,L"购买后自动切换");
+    WCHAR text[48];
+    for (int i=0; i<2; ++i) {
+        int boxes=bait_boxes[i];
+        swprintf(text,48,L"买 %d 盒   ·   %d 金币",boxes,boxes*bait_price[bait]);
+        button(620,462+i*81,298,20+i,text,!i);
+    }
+}
+static void gallery_info(void) {
+    Pet *p = g.pet + selected;
+    Experience xp = experience(p);
+    label(36,14,300,52,title,white,false,L"我的宠物");
+    button(816, 24, 124, 4, L"商店", false);
+    button(816, 94, 124, 5, L"繁殖", false);
+    button(816, 164, 124, 17, L"鱼饵", false);
+    label(320,17,320,46,normal,mint,true,L"%02d   /   %02d", selected+1,g.tank.count);
+    label(42,409,415,48,title,white,false,L"%ls",name(p));
+    label(42,458,431,33,small,muted,false,L"#%04u  ·  %ls  ·  %ls  ·  %d天%d小时",
+          p->uid,species[p->species],traits[p->trait],(int)(p->age/DAY),(int)(p->age/3600%24));
+    COLORREF gold=RGB(255,205,104);
+    if (xp.required)
+        label(42,497,426,32,small,gold,false,L"Lv.%d    经验  %lld / %lld",xp.level,xp.earned,xp.required);
+    else
+        label(42,497,426,32,small,gold,false,L"Lv.%d    已满级",xp.level);
+    int fill = xp.required ? (int)(xp.earned*398/xp.required) : 398;
+    rect(42,534,398,7,navy,7);
+    if(fill) rect(42,534,fill,7,gold,7);
+    const WCHAR *attr[]={L"饱食",L"健康",L"心情",L"亲密"};
+    int val[]={p->full,p->health,p->mood,p->bond};
+    for(int j=0;j<4;j++){
+        int x=492+(j%2)*230, y=418+(j/2)*70;
+        label(x,y,83,34,small,muted,false,L"%ls",attr[j]);
+        label(x+139,y,52,34,normal,white,true,L"%d",val[j]);
+        rect(x,y+42,190,7,navy,7);
+        if(val[j]) rect(x,y+42,val[j]*190/100,7,mint,7);
+    }
+    label(36,573,888,40,small,muted,true,
+          g.tank.count > 1 ? L"左右滑动切换宠物    ·    上滑查看资料    ·    下滑返回    ·    轻点观赏"
+                           : L"上滑查看资料    ·    下滑返回    ·    轻点观赏");
+}
+#include "breeding.h"
+static void draw_page(void) {
     count = 0;
     SetBkMode(screen, TRANSPARENT);
-    if (page == TANK || page == MODEL) {
+    if (page == BAIT) {
+        bait_options();
+        return;
+    }
+    if (page == SHOP) {
+        shop();
+        return;
+    }
+    if (page == GALLERY) {
+        rect(0,0,960,640,RGB(7,16,27),0);
+        pedestal(slide);
+        gallery_info();
+        return;
+    }
+    if (page == MODEL) {
+        pedestal(0);
+        return;
+    }
+    if (page == TANK) {
         BITMAPINFO bi = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER),
                                        .biWidth = WIDTH,
                                        .biHeight = -HEIGHT,
@@ -123,16 +626,21 @@ static void draw(void) {
                                        .biBitCount = 32}};
         StretchDIBits(screen, 0, 0, 960, 640, 0, 0, WIDTH, HEIGHT, image, &bi, DIB_RGB_COLORS,
                       SRCCOPY);
-        if (page == MODEL) {
-            button(30, 26, 116, 1, L"返回", false);
-            return;
-        }
-        for (int k = 0; k < 5; k++)
+        for (int k = 0; k < FOOD_BATCHES; k++)
             for (int i = 0; i < GRAINS; i++) {
                 Grain z = food.batch[k].grain[i];
-                if (z.live)
-                    rect((z.x - g.tank.camera.x / UNIT) * 2 - 4,
-                         (z.y - g.tank.camera.y / UNIT) * 2 - 4, 8, 8, RGB(255, 204, 100), 8);
+                if (z.live && food.batch[k].age_ms >= z.delay) {
+                    int x = z.x * 2 - g.tank.camera.x * 2 / UNIT;
+                    int y = z.y * 2 - g.tank.camera.y * 2 / UNIT;
+                    int r = z.radius;
+                    if (z.bite_ms>BITE_MS/2)
+                        r=max(1,r*(BITE_MS-z.bite_ms)/(BITE_MS/2));
+                    COLORREF tint=bait_color[food.batch[k].type];
+                    rect(x-r, y-r, 2*r, 2*r, tint, 2*r);
+                    if (r<=1) continue;
+                    rect(x-r, y-r, 2*r-2, 2*r-2, RGB((GetRValue(tint)+255)/2,(GetGValue(tint)+255)/2,(GetBValue(tint)+255)/2), 2*r);
+                    rect(x-2, y-2, 2, 2, RGB(255, 248, 198), 2);
+                }
             }
         // Leave the aquarium unobstructed unless every pet has left the viewport.
         int nearest = 0, distance = INT_MAX;
@@ -149,37 +657,47 @@ static void draw(void) {
                 distance = d;
             }
         }
-        if (!visible)
+        if (!visible && !preview.active)
             button(363, 290, 234, 200 + nearest, L"定位最近的宠物", false);
         if (menu) {
             label(32, 16, 350, 46, title, white, false, L"CyberFish");
             label(32, 60, 620, 32, small, muted, false,
-                  L"方向键移动视角   ·   双击投喂   ·   点击宠物查看资料");
+                  L"方向键移动视角   ·   双击投喂   ·   点击宠物预览");
             label(650, 17, 290, 44, normal, mint, true, L"%d / 13 只     %d 金币", g.tank.count,
                   g.coins);
-            const WCHAR *bar[] = {L"投喂", L"宠物", L"商店", L"繁殖", L"收纳"};
-            for (int i = 0; i < 5; i++)
-                button(32 + i * 181, 555, 170, 2 + i, bar[i], i == 0);
-            label(32, 509, 900, 36, small, muted, false, L"%ls鱼食    营养 × %d    健康 × %d",
-                  diet[meal], g.stock[1], g.stock[2]);
+            label(32, 561, 900, 36, small, muted, false, L"当前 %ls鱼饵    ·    普通 × %d    营养 × %d    健康 × %d",
+                  diet[meal], g.stock[0], g.stock[1], g.stock[2]);
         }
     } else {
         rect(0, 0, 960, 640, RGB(7, 16, 27), 0);
         const WCHAR *head[] = {L"",         L"我的宠物", L"水族商店", L"收纳箱",
                                L"繁殖中心", L"宠物资料", L"",         L"修改昵称"};
         label(38, 24, 400, 54, title, white, false, L"%ls", head[page]);
-        label(520, 24, 250, 54, normal, mint, true, L"%d 金币", g.coins);
-        button(794, 24, 130, 1, L"返回", false);
+        label(page == PROFILE ? 690 : 520, 24, 250, 54, normal, mint, true, L"%d 金币", g.coins);
+        if (page != PROFILE)
+            button(794, 24, 130, 1, L"返回", false);
         if (page == PROFILE) {
             Pet *p = g.pet + selected;
-            label(42, 112, 870, 56, title, mint, false, L"%ls   ·   Lv.%d", name(p), level(p));
-            label(42, 173, 880, 40, normal, muted, false,
-                  L"%ls    #%04u     %ls    %d 天 %d 小时    %d XP", species[p->species], p->uid,
+            label(42, 90, 870, 56, title, mint, false, L"%ls   ·   Lv.%d", name(p), level(p));
+            label(42, 145, 880, 40, normal, muted, false,
+                  L"%ls    #%04u     %ls    %d 天 %d 小时    %lld XP", species[p->species], p->uid,
                   traits[p->trait], (int)(p->age / DAY), (int)(p->age / 3600 % 24), p->xp);
+            Experience xp = experience(p);
+            COLORREF gold = RGB(255, 205, 104);
+            if (xp.required)
+                label(44, 191, 840, 34, small, gold, false,
+                      L"升级经验    %lld / %lld     ·     距离 Lv.%d 还需 %lld XP",
+                      xp.earned, xp.required, xp.level + 1, xp.required - xp.earned);
+            else
+                label(44, 191, 840, 34, small, gold, false, L"升级经验    已满级");
+            int fill = xp.required ? xp.earned * 834 / xp.required : 834;
+            rect(44, 233, 834, 10, navy, 8);
+            if (fill)
+                rect(44, 233, fill, 10, gold, 8);
             int data[] = {p->full, p->health, p->mood, p->bond};
             const WCHAR *attr[] = {L"饱食", L"健康", L"心情", L"亲密"};
             for (int j = 0; j < 4; j++) {
-                int x = 44 + j % 2 * 448, y = 235 + j / 2 * 94;
+                int x = 44 + j % 2 * 448, y = 256 + j / 2 * 83;
                 label(x, y, 382, 44, normal, white, false, L"%ls   %d / 100", attr[j], data[j]);
                 rect(x, y + 50, 386, 9, navy, 8);
                 if (data[j])
@@ -188,73 +706,188 @@ static void draw(void) {
             label(44, 435, 890, 40, small, muted, false,
                   L"亲代编号   %u / %u      繁殖冷却   %d 分钟", p->parents[0], p->parents[1],
                   (int)(max(0LL, p->cooldown - g.stamp) + 59) / 60);
-            button(42, 530, 200, 7, L"定位", true);
-            button(262, 530, 200, 8, L"3D 观赏", false);
-            button(482, 530, 200, 9, L"收纳", false);
-            button(702, 530, 200, 10, L"改名", false);
+            int action_width = g.stored ? 268 : 410;
+            int step = action_width + 16;
+            button(44, 515, action_width, 9, L"收纳", false);
             if (g.stored)
-                button(735, 422, 165, 12, L"交换宠物", false);
+                button(44 + step, 515, action_width, 12, L"交换宠物", false);
+            button(44 + (g.stored ? 2 : 1) * step, 515, action_width, 10, L"改名", false);
+            label(0, 591, 960, 38, small, muted, true, L"下拉返回展示台");
         } else if (page == RENAME) {
             label(44, 136, 880, 50, normal, muted, false, L"键入新名称，回车确认，留空恢复品种名");
             label(44, 240, 880, 70, title, mint, false, L"%ls_", editing);
             button(44, 365, 200, 11, L"确认", true);
+        } else if (page == PAIR) {
+            draw_pairing();
         } else {
-            int n = page == SHOP ? SPECIES : page == BOXPAGE ? g.stored : g.tank.count;
-            if (page == PAIR) {
-                if (g.hatch)
-                    label(38, 92, 890, 40, normal, mint, false, L"%ls孵化中，剩余 %d 分钟",
-                          species[g.embryo], (int)(g.hatch - g.stamp + 59) / 60);
-                else
-                    label(38, 92, 890, 40, small, muted, false,
-                          L"选择同种两只   ·   21 级且满 14 天   ·   健康 70   ·   饱食 60   ·   "
-                          L"50 金币");
-            } else
-                label(38, 92, 890, 40, small, muted, false, L"%ls",
-                      page == SHOP
-                          ? L"点击购买幼体，每只 100 金币。下方可选鱼食，消耗完后再次点击补货。"
-                      : page == BOXPAGE ? (swapping ? L"选择一只收纳中的宠物，与当前宠物交换。"
-                                                    : L"点击放回鱼缸，收纳期间停止成长和消耗。")
-                                        : L"点击宠物查看属性、定位或收纳。");
+            int n = g.stored;
+            label(38, 92, 680, 40, small, muted, false, L"%ls",
+                  swapping ? L"选择一只收纳中的宠物，与当前宠物交换。"
+                           : L"点击放回鱼缸，收纳期间停止成长和消耗。");
+            if (n) button(750, 88, 174, 6, swapping ? L"单独放回鱼缸" : L"交换宠物", false);
             for (int i = 0; i < n; i++) {
-                int j = page == BOXPAGE ? g.tank.count + i : i;
+                int j = g.tank.count + i;
                 WCHAR line[70];
-                if (page == SHOP)
-                    swprintf(line, 70, L"%ls    100", species[i]);
-                else
-                    swprintf(line, 70, L"#%u  %.8ls  Lv.%d", g.pet[j].uid, name(g.pet + j),
+                swprintf(line, 70, L"#%u  %.8ls  Lv.%d", g.pet[j].uid, name(g.pet + j),
                              level(g.pet + j));
                 button(38 + (i % 3) * 300, 151 + i / 3 * 72, 282, 100 + i, line,
-                       page == PAIR && first == i);
-            }
-            if (page == SHOP) {
-                button(38, 536, 282, 20, L"普通  ·  免费", meal == 0);
-                button(338, 536, 282, 21, L"营养  ·  20 币 / 10 份", meal == 1);
-                button(638, 536, 282, 22, L"健康  ·  30 币 / 10 份", meal == 2);
+                       false);
             }
             if (!n)
                 label(38, 224, 880, 80, title, muted, true, L"收纳箱为空");
         }
     }
+}
+static void fade_gallery_info(float opacity) {
+    if (opacity <= 0.f) return;
+    HDC dst = screen;
+    HBITMAP layer = CreateCompatibleBitmap(dst,960,640);
+    HDC overlay = CreateCompatibleDC(dst);
+    HGDIOBJ old = SelectObject(overlay,layer);
+    BitBlt(overlay,0,0,960,640,dst,0,0,SRCCOPY);
+    screen = overlay;
+    SetBkMode(screen,TRANSPARENT);
+    gallery_info();
+    count = 0; // Fading controls are not interactive.
+    screen = dst;
+    BLENDFUNCTION blend = {AC_SRC_OVER,0,(BYTE)lroundf(opacity*255.f),0};
+    AlphaBlend(dst,0,0,960,640,overlay,0,0,960,640,blend);
+    SelectObject(overlay,old);
+    DeleteDC(overlay);
+    DeleteObject(layer);
+}
+static void draw_zoom(void) {
+    count = 0;
+    float z = zoom_fraction();
+    rect(0,0,960,640,RGB(7,16,27),0);
+    pedestal((int)(slide * (1.f-z)));
+    // Clear the lower third before the model expands into the text area.
+    float opacity = max(0.f, 1.f - z*3.f);
+    fade_gallery_info(opacity);
+}
+static void draw_preview(void) {
+    int target = page;
+    bool saved_menu = menu;
+    page = TANK;
+    menu = false;
+    draw_page();
+    HDC dst = screen;
+    HDC layer = CreateCompatibleDC(dst);
+    BITMAPINFO bi = {.bmiHeader = {.biSize=sizeof(BITMAPINFOHEADER),.biWidth=960,
+        .biHeight=-640,.biPlanes=1,.biBitCount=32}};
+    void *bits = NULL;
+    HBITMAP bmp = CreateDIBSection(dst,&bi,DIB_RGB_COLORS,&bits,NULL,0);
+    if (layer && bmp) {
+        HGDIOBJ old = SelectObject(layer,bmp);
+        screen = layer;
+        // Stagger the two sets of labels so they never overlap.
+        if (preview.stage < .45f && (preview.tank_menu || testing)) {
+            menu = preview.tank_menu;
+            draw_page();
+            if (testing) button(364,8,232,50,L"测试   F8  +1 天",false);
+            BYTE alpha = (BYTE)lroundf(255.f*(1.f-preview.stage/.45f));
+            BLENDFUNCTION ui = {AC_SRC_OVER,0,alpha,0};
+            AlphaBlend(dst,0,0,960,640,layer,0,0,960,640,ui);
+        }
+        page = GALLERY;
+        rect(0,0,960,640,RGB(7,16,27),0);
+        pedestal(0);
+        screen = dst;
+        BYTE tank_alpha = (BYTE)lroundf(255.f*(1.f-preview.stage));
+        BLENDFUNCTION blend = {AC_SRC_OVER,0,tank_alpha,0};
+        AlphaBlend(layer,0,0,960,640,dst,0,0,960,640,blend);
+        GdiFlush();
+        paint_mesh(bits,640,preview_mesh,preview.x,preview.y,preview.scale,960,false);
+        BitBlt(dst,0,0,960,640,layer,0,0,SRCCOPY);
+        SelectObject(layer,old);
+        fade_gallery_info((preview.stage-.55f)/.45f);
+    }
+    menu = saved_menu;
+    if (bmp) DeleteObject(bmp);
+    if (layer) DeleteDC(layer);
+    page = target;
+    count = 0;
+}
+static void draw(void) {
+    if (preview.active) {
+        draw_preview();
+        return;
+    }
+    if (transitioning) {
+        draw_zoom();
+        return;
+    }
+    if (sheet_visible()) {
+        int target = page;
+        page = GALLERY;
+        draw_page();
+        page = PROFILE;
+        POINT origin;
+        SetViewportOrgEx(screen, 0, SHEET_H-sheet_height, &origin);
+        draw_page();
+        rect(0, 0, 960, 2, RGB(34, 65, 80), 0);
+        SetViewportOrgEx(screen, origin.x, origin.y, NULL);
+        page = target;
+        count = 0;
+        return;
+    }
+    draw_page();
+    if (page == MODEL) return;
+    if (testing && page == TANK)
+        button(364, 8, 232, 50, L"测试   F8  +1 天", false);
     if (now < until) {
         rect(237, 105, 486, 52, RGB(23, 64, 72), 18);
         label(237, 105, 486, 52, small, white, true, L"%ls", note);
     }
 }
-static void action(int id) {
-    const char *err = NULL;
-    if (id == 1) {
-        show(page == MODEL || page == RENAME ? PROFILE : TANK);
+static void next_day(void) {
+    now = GetTickCount64();
+    if (!testing) {
+        notice("请打开 CyberFishTest.exe 使用 F8");
         return;
     }
-    if (id == 2) {
-        if (!feed(&g, &food, g.tank.camera.x / UNIT + WIDTH / 2, g.tank.camera.y / UNIT + 90, meal))
-            notice("投喂间隔为 3 秒");
-        else {
-            if (meal && !g.stock[meal])
-                meal = 0;
-            menu = false;
-            save();
-        }
+    int64_t real = (int64_t)time(NULL);
+    int64_t start = real + offset;
+    if (start < g.stamp)
+        start = g.stamp;
+    offset = start + DAY - real;
+    advance(&g, start + DAY);
+    swprintf(note, 96, L"已推进 1 天   ·   首只宠物 %d 天   ·   %d 金币",
+             (int)(g.pet[0].age / DAY), g.coins);
+    until = now + 2600;
+    save();
+}
+static void action(int id) {
+    if (id == 50) {
+        next_day();
+        return;
+    }
+    const char *err = NULL;
+    if (id == 1) {
+        if (page == MODEL || page == SHOP || page == PAIR || page == BAIT)
+            show(GALLERY);
+        else if (page == RENAME || page == BOXPAGE)
+            show(PROFILE);
+        else if (page == GALLERY)
+            start_preview(TANK);
+        else if (page == PROFILE && from_gallery)
+            settle_sheet(GALLERY);
+        else
+            show(TANK);
+        return;
+    }
+    if (id == 13 || id == 14) {
+        flip(id == 13 ? -1 : 1);
+        return;
+    }
+    if (page == SHOP && id == 16) {
+        err = buy(&g, product);
+        notice(err ? err : "购买成功，幼体已放入鱼缸");
+        if (!err) save();
+        return;
+    }
+    if (id == 15) {
+        settle_sheet(PROFILE);
         return;
     }
     if (id == 12) {
@@ -262,9 +895,13 @@ static void action(int id) {
         show(BOXPAGE);
         return;
     }
-    if (id >= 3 && id <= 6) {
-        swapping = false;
-        show((int[]){LIST, SHOP, PAIR, BOXPAGE}[id - 3]);
+    if (page == BOXPAGE && id == 6) {
+        swapping = !swapping;
+        return;
+    }
+    if (page == GALLERY && (id == 4 || id == 5 || id == 17)) {
+        if (id == 17) bait=meal;
+        show(id == 4 ? SHOP : id == 5 ? PAIR : BAIT);
         return;
     }
     if (id >= 200) {
@@ -272,22 +909,23 @@ static void action(int id) {
         id = 7;
     }
     if (id == 7) {
-        FishInstance *f = g.tank.fish + selected;
-        g.tank.camera = (Camera){.x = max(0, min(f->x - WIDTH * UNIT / 2, WIDTH * UNIT)),
-                                 .y = max(0, min(f->y - HEIGHT * UNIT / 2, HEIGHT * UNIT))};
+        focus_pet();
         show(TANK);
         menu = false;
         return;
     }
-    if (id == 8) {
-        angle = 0;
+    if (id == 8 && page == GALLERY) {
+        if (!transitioning) {
+            angle = sine_mdeg(gallery_time * 30) * 22000 / 16384;
+            return_angle = angle;
+        }
         show(MODEL);
         return;
     }
     if (id == 9) {
         err = transfer(&g, selected);
         if (!err)
-            show(LIST);
+            show(GALLERY);
     }
     if (id == 10) {
         editing[0] = 0;
@@ -298,27 +936,31 @@ static void action(int id) {
         wcscpy((WCHAR *)g.pet[selected].name, editing);
         show(PROFILE);
     }
-    if (id >= 20 && id <= 22) {
-        int k = id - 20, cost = k == 1 ? 20 : 30;
-        if (k && !g.stock[k]) {
-            if (g.coins < cost) {
-                notice("金币不足");
-                return;
-            }
-            g.coins -= cost;
-            g.stock[k] = 10;
+    if (page == BAIT && (id == 20 || id == 21 || id == 23)) {
+        if (id == 23) {
+            if (g.stock[bait]) meal=bait;
+            return;
         }
-        meal = k;
+        int boxes = bait_boxes[id-20];
+        int portions = boxes * PORTIONS_PER_BOX;
+        int cost = boxes * bait_price[bait];
+        if (g.coins < cost) {
+            notice("金币不足");
+            return;
+        }
+        if (g.stock[bait]>INT_MAX-portions) {
+            notice("库存已满");
+            return;
+        }
+        g.coins-=cost;
+        g.stock[bait]+=portions;
+        meal=bait;
+        until=0;
+        save();
+        return;
     }
     if (id >= 100) {
         int i = id - 100;
-        if (page == LIST) {
-            selected = i;
-            show(PROFILE);
-            return;
-        }
-        if (page == SHOP)
-            err = buy(&g, i);
         if (page == BOXPAGE) {
             if (swapping) {
                 if (!swap_pet(&g, selected, i))
@@ -327,14 +969,6 @@ static void action(int id) {
                     show(PROFILE);
             } else
                 err = transfer(&g, i + g.tank.count);
-        }
-        if (page == PAIR) {
-            if (first < 0) {
-                first = i;
-                return;
-            }
-            err = breed(&g, first, i);
-            first = -1;
         }
     }
     if (err)
@@ -348,15 +982,41 @@ static int width = 960, height = 640, left, top;
 static void click(int x, int y) {
     POINT pt = {x, y};
     hide = now + 5000;
+    if (page == PROFILE) {
+        pressed_button = 0;
+        for (int i = 0; i < count; i++)
+            if (PtInRect(&buttons[i].r, pt)) pressed_button = buttons[i].id;
+        down = 1;
+        dragged = false;
+        dx = x;
+        swipe_y = y;
+        return;
+    }
     for (int i = 0; i < count; i++)
         if (PtInRect(&buttons[i].r, pt)) {
             action(buttons[i].id);
             return;
         }
+    if (page == PAIR) {
+        pair_press(x,y);
+        return;
+    }
+    dragged = false;
+    if (stage_page(page)) {
+        down = 1;
+        dx = x;
+        swipe_y = y;
+        drag_origin=slide;
+        slide_left=0;
+        return;
+    }
     if (page == MODEL) {
         down = 1;
         dx = x;
+        swipe_y = y;
         base = angle;
+        demo.consumed = demo.active || demo.fade > 0;
+        demo.pressed = GetTickCount64();
         return;
     }
     if (page != TANK)
@@ -373,7 +1033,7 @@ static void click(int x, int y) {
     }
     if (best >= 0) {
         selected = best;
-        show(PROFILE);
+        start_preview(GALLERY);
     } else
         menu = !menu;
 }
@@ -392,10 +1052,10 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         show(TANK);
         frame(w);
         hide = now + 5000;
-        SetTimer(w, 1, 50, NULL);
+        SetTimer(w, 1, 16, NULL);
         return 0;
     case WM_TIMER:
-        frame(w);
+        if (slide_left || (down && stage_page(page)) || preview.active || transitioning || sheet_visible() || demo.active || GetTickCount64() - last >= 45) frame(w);
         return 0;
     case WM_SIZE:
         width = max(3, min((int)LOWORD(lp), (int)HIWORD(lp) * 3 / 2));
@@ -405,12 +1065,18 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
+        if (sheet_left || preview.active) return 0;
         if (x < 0 || x >= 960 || y < 0 || y >= 640)
             return 0;
+        if (msg == WM_LBUTTONDBLCLK && testing && page == TANK &&
+            x >= 364 && x < 596 && y >= 8 && y < 62)
+            return 0;
         if (msg == WM_LBUTTONDBLCLK && page == TANK) {
-            if (feed(&g, &food, g.tank.camera.x / UNIT + x / 2, g.tank.camera.y / UNIT + y / 2,
+            if (!g.stock[meal])
+                notice("鱼饵已用完，请在宠物展示台购买或切换");
+            else if (feed(&g, &food, g.tank.camera.x / UNIT + x / 2, g.tank.camera.y / UNIT + y / 2,
                      meal)) {
-                if (meal && !g.stock[meal])
+                if (meal && !g.stock[meal] && g.stock[0])
                     meal = 0;
                 menu = false;
                 save();
@@ -423,16 +1089,93 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         frame(w);
         UpdateWindow(w);
         return 0;
+    case WM_MOUSEWHEEL:
+        if (page==PAIR && !down) {
+            scroll_cards(pairing.scroll-GET_WHEEL_DELTA_WPARAM(wp)*ROW_H/WHEEL_DELTA);
+            InvalidateRect(w,NULL,FALSE);
+        }
+        return 0;
     case WM_MOUSEMOVE:
-        if (down)
+        if (page==PAIR && down) {
+            pair_move(x,y);
+            InvalidateRect(w,NULL,FALSE);
+            return 0;
+        }
+        if (down && (abs(x-dx) >= 10 || abs(y-swipe_y) >= 10))
+            dragged = true;
+        if (down && dragged && !transitioning && (page == PROFILE || page == GALLERY)) {
+            int dy = abs(y-swipe_y) > abs(x-dx) ? y-swipe_y : 0;
+            sheet_height = page == PROFILE ? SHEET_H-max(0,min(SHEET_H,dy)) : max(0,min(SHEET_H,-dy));
+        }
+        if (down && stage_page(page)) {
+            int delta=abs(x-dx)>abs(y-swipe_y) ? x-dx : 0;
+            slide=stage_count()>1 ? max(-PAGE_STEP,min(PAGE_STEP,drag_origin+delta)) : 0;
+        }
+        else if (down && page == MODEL && dragged && !demo.consumed && !transitioning)
             angle = ((base + (x - dx) * 375) % 360000 + 360000) % 360000;
         return 0;
     case WM_LBUTTONUP:
+        if (page==PAIR && down) {
+            pair_release(x,y);
+            if (GetCapture()==w) ReleaseCapture();
+            frame(w);
+            return 0;
+        }
+        // A release can cross the threshold between two WM_TIMER messages.
+        if (down && page == MODEL)
+            trigger_swim(GetTickCount64());
+        if (down && page == MODEL && demo.consumed) {
+            down = 0;
+            if (GetCapture()==w) ReleaseCapture();
+            return 0;
+        }
+        if (down && page == MODEL && !dragged && abs(x-dx)<10 && abs(y-swipe_y)<10) {
+            if (GetCapture()==w) ReleaseCapture();
+            action(1);
+            frame(w);
+            return 0;
+        }
+        if (down && page == PROFILE) {
+            int dy = y-swipe_y;
+            down = 0;
+            if (GetCapture()==w) ReleaseCapture();
+            if (dy >= 64 && dy > abs(x-dx))
+                action(1);
+            else if (!dragged && abs(dy)<10 && abs(x-dx)<10 && pressed_button)
+                action(pressed_button);
+            else
+                settle_sheet(PROFILE);
+            frame(w);
+            return 0;
+        }
+        if (down && stage_page(page)) {
+            int delta = x-dx, vertical = y-swipe_y;
+            down=0;
+            if (page == GALLERY && abs(vertical) >= 64 && abs(vertical) > abs(delta))
+                action(vertical < 0 ? 15 : 1);
+            else if (page == GALLERY && sheet_height)
+                settle_sheet(GALLERY);
+            else if (abs(delta) >= 64 && abs(delta) > abs(vertical) && stage_count()>1) {
+                slide=max(-PAGE_STEP,min(PAGE_STEP,drag_origin+delta));
+                flip(delta < 0 ? 1 : -1);
+            }
+            else if (page == GALLERY && !dragged && abs(delta)<10 && abs(y-swipe_y)<10)
+                action(8);
+            else
+                settle_slide();
+            if (GetCapture()==w) ReleaseCapture();
+            frame(w);
+            return 0;
+        }
         if (down)
             ReleaseCapture();
         down = 0;
         return 0;
     case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+        if (page==PAIR) pairing.drag=-1;
+        if (down && stage_page(page)) settle_slide();
+        if (down && sheet_visible() && !sheet_left) settle_sheet(page);
         down = 0;
         return 0;
     case WM_CHAR:
@@ -449,15 +1192,21 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_KEYDOWN:
-        if (wp == VK_ESCAPE) {
+        if (!preview.active && !sheet_left && stage_page(page) && (wp == VK_LEFT || wp == VK_RIGHT) && !down && !(lp & (1L << 30))) {
+            flip(wp == VK_LEFT ? -1 : 1);
+            frame(w);
+            return 0;
+        }
+        if (wp == VK_ESCAPE && !preview.active) {
             if (page == TANK)
                 DestroyWindow(w);
             else
                 action(1);
         }
-        if (testing && wp == VK_F8) {
-            offset += DAY;
-            notice("测试时间推进一天");
+        if (wp == VK_F8 && !(lp & (1L << 30))) {
+            next_day();
+            frame(w);
+            UpdateWindow(w);
         }
         return 0;
     case WM_ERASEBKGND:
@@ -495,7 +1244,17 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI WinMain(HINSTANCE app, HINSTANCE prev, LPSTR args, int visible) {
     (void)prev;
     SetProcessDPIAware();
-    testing = !strcmp(args, "--test");
+#ifdef CYBERFISH_TEST
+    (void)args;
+    testing = true;
+#else
+    char *arg = strtok(args, " \t\"");
+    while (arg) {
+        if (!_stricmp(arg, "--test"))
+            testing = true;
+        arg = strtok(NULL, " \t\"");
+    }
+#endif
     HANDLE lock =
         CreateMutexW(NULL, FALSE, testing ? L"Local\\CyberFishTest" : L"Local\\CyberFishPlay");
     if (!lock || GetLastError() == ERROR_ALREADY_EXISTS)
@@ -519,8 +1278,11 @@ int WINAPI WinMain(HINSTANCE app, HINSTANCE prev, LPSTR args, int visible) {
         }
         game_new(&g, time(NULL));
     }
-    if (testing)
-        offset = max(0LL, g.stamp - time(NULL));
+    if (!g.stock[0]) meal=g.stock[1]?1:g.stock[2]?2:0;
+    if (testing) {
+        int64_t ahead = g.stamp - (int64_t)time(NULL);
+        offset = ahead > 0 ? ahead : 0;
+    }
     WNDCLASSW wc = {.style = CS_DBLCLKS,
                     .lpfnWndProc = events,
                     .hInstance = app,

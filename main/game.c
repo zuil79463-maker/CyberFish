@@ -1,6 +1,8 @@
 #include "game.h"
 #include "render/renderer.h"
 #include <stdlib.h>
+#include <math.h>
+#include <limits.h>
 #include <string.h>
 static int clamp(int v, int a, int b) { return v < a ? a : v > b ? b : v; }
 static int growth(const Pet *p) {
@@ -10,14 +12,17 @@ static int growth(const Pet *p) {
            : hours >= 72  ? 65 + (hours - 72) * 15 / 96
                           : 55 + hours * 10 / 72;
 }
-int level(const Pet *p) {
-    int n = 1, xp = p->xp;
-    while (n < 30 && xp >= 15 + 5 * n) {
-        xp -= 15 + 5 * n;
+Experience experience(const Pet *p) {
+    int n = 1;
+    int64_t xp = p->xp, cost = FIRST_XP;
+    while (n < MAX_LEVEL && xp >= cost) {
+        xp -= cost;
+        cost = next_xp_cost(cost);
         n++;
     }
-    return n;
+    return (Experience){n, xp, n == MAX_LEVEL ? 0 : cost};
 }
+int level(const Pet *p) { return experience(p).level; }
 static Pet born(Game *g, int species, int trait) {
     return (Pet){.uid = ++g->serial,
                  .species = species,
@@ -47,14 +52,14 @@ static void sync_tank(Game *g, int n) {
 }
 void game_new(Game *g, int64_t now) {
     *g = (Game){.coins = 100, .stamp = now, .day = (now + 28800) / DAY};
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < STARTERS; i++)
         g->pet[i] = born(g, i, i == 2 ? 3 : i);
-    sync_tank(g, 3);
+    sync_tank(g, STARTERS);
 }
 bool game_valid(const Game *g) {
     int n = g->tank.count;
     if (n < 1 || n > SPECIES || g->stored < 0 || g->stored > BOX || g->coins < 0 || g->stamp <= 0 ||
-        !g->tank.random ||
+        g->stock[0]<0 || g->stock[1]<0 || g->stock[2]<0 || !g->tank.random ||
         (g->hatch && (n >= SPECIES || (unsigned)g->embryo >= SPECIES || (unsigned)g->trait >= 5)))
         return false;
     for (int i = 0; i < n + g->stored; i++) {
@@ -76,6 +81,13 @@ static void add(Game *g, Pet p) {
     memmove(g->pet + n + 1, g->pet + n, g->stored * sizeof(Pet));
     g->pet[n] = p;
     sync_tank(g, n + 1);
+}
+// Both active and stored pets count, regardless of how they joined the tank.
+bool species_unlocked(const Game *g, int species) {
+    for (int i = 0; i < g->tank.count + g->stored; ++i)
+        if (g->pet[i].species == species)
+            return true;
+    return false;
 }
 const char *buy(Game *g, int species) {
     if ((unsigned)species >= SPECIES)
@@ -118,32 +130,39 @@ const char *transfer(Game *g, int index) {
     sync_tank(g, n);
     return NULL;
 }
-const char *breed(Game *g, int a, int b) {
+const char *breeding_error(const Game *g, int a, int b) {
     if (a < 0 || b < 0 || a >= g->tank.count || b >= g->tank.count || a == b)
-        return "请选择两只不同的宠物";
+        return "不能重复选同一只";
     if (g->hatch)
         return "正在孵化";
     if (g->tank.count >= SPECIES)
         return "请先腾出一个位置";
-    Pet *x = g->pet + a, *y = g->pet + b;
+    const Pet *x = g->pet + a, *y = g->pet + b;
     if (x->species != y->species)
         return "必须是相同品种";
-    if (level(x) <= 20 || level(y) <= 20)
-        return "双方均需达到 21 级";
+    if (level(x) < BREED_LEVEL || level(y) < BREED_LEVEL)
+        return "双方至少 15 级";
     if (x->age < 14 * DAY || y->age < 14 * DAY)
-        return "双方均需满 14 天";
-    if (x->health < 70 || y->health < 70 || x->full < 60 || y->full < 60)
-        return "健康至少 70，饱食至少 60";
+        return "双方需满 14 天";
+    if (x->health < 70 || y->health < 70)
+        return "健康至少 70";
     if (x->cooldown > g->stamp || y->cooldown > g->stamp)
         return "亲代冷却中";
     for (int j = 0; j < 2; j++) {
         uint32_t u = x->parents[j];
         if (u == y->uid || y->parents[j] == x->uid ||
             (u && (u == y->parents[0] || u == y->parents[1])))
-            return "亲子或共同亲代不能配对";
+            return "亲子或有共同亲代";
     }
     if (g->coins < 50)
         return "需要 50 金币";
+    return NULL;
+}
+const char *breed(Game *g, int a, int b) {
+    const char *error = breeding_error(g, a, b);
+    if (error)
+        return error;
+    Pet *x = g->pet + a, *y = g->pet + b;
     g->coins -= 50;
     g->parents[0] = x->uid;
     g->parents[1] = y->uid;
@@ -193,25 +212,51 @@ bool advance(Game *g, int64_t now) {
 }
 bool feed(Game *g, Food *all, int x, int y, int type) {
     Serving *food = NULL;
-    for (int k = 0; k < 5; k++)
-        if (!all->batch[k].left) {
+    for (int k = 0; k < FOOD_BATCHES; k++)
+        if (!all->batch[k].active) {
             food = all->batch + k;
             break;
         }
-    if (!food || all->cooldown || type < 0 || type > 2 || (type && !g->stock[type]))
+    if (!food || all->cooldown || type < 0 || type > 2 || g->stock[type] <= 0)
         return false;
-    if (type)
-        g->stock[type]--;
+    g->stock[type]--;
     all->cooldown = 3000;
-    *food = (Serving){.left = 15000, .type = type};
-    for (int j = 0; j < GRAINS; j++)
-        food->grain[j] =
-            (Grain){.x = clamp(x + 12 * (j - 2), 20, TANK_W - 20), .y = y, .live = true};
+    *food = (Serving){.active = true, .type = type};
+    // Scatter from one spot. Alternate sides so each handful spreads out.
+    int side = rand() % 2 ? 1 : -1;
+    for (int j = 0; j < GRAINS; j++) {
+        Grain *z = food->grain + j;
+        z->x = z->origin_x = clamp(x + rand()%7 - 3, 4, TANK_W - 4);
+        z->y = z->origin_y = clamp(y + rand()%7 - 3, 4, TANK_H - 4);
+        z->delay = j ? j * 48 + rand()%35 : 0;
+        z->live = true;
+        z->radius = 3 + rand()%3;
+        z->vx = side * (j == 4 ? rand()%24 : 28 + (j/2)*60 + rand()%45);
+        side = -side;
+        z->vy = rand()%105 - 70;
+        z->sink = 6 + rand()%8 + (z->radius-3)*2;
+        z->phase = (rand()%628)*0.01f;
+    }
     return true;
+}
+// Analytic linear drag: the initial impulse decays, gravity and buoyancy
+// settle into terminal speed. Sampling by age keeps trajectories frame independent.
+static void drift(Grain *z, int age) {
+    float t = (age - z->delay) * .001f;
+    float impulse = (1.f - expf(-2.5f*t)) / 2.5f;
+    float current = 5.f * (sinf(t*1.3f + z->phase) - sinf(z->phase));
+    float x = z->origin_x + z->vx*impulse + current;
+    float y = z->origin_y + z->sink*t + (z->vy-z->sink)*impulse;
+    if (x < 4) x = 4 + (4-x)*.4f;
+    if (x > TANK_W-4) x = TANK_W-4 - (x-TANK_W+4)*.4f;
+    z->x = (int)lroundf(x);
+    z->y = clamp((int)lroundf(y),4,TANK_H-4);
+    if (z->y==TANK_H-4) z->expires_ms=age+FLOOR_MS;
 }
 static void eat(Game *g, Serving *food, Pet *p) {
     int before = level(p);
-    p->xp += food->type == 1 ? 10 : 5;
+    if (before < MAX_LEVEL)
+        p->xp += food->type == 1 ? 10 : 5;
     if (level(p) > before)
         g->coins += 5;
     p->bond = clamp(p->bond + 2, 0, 100);
@@ -229,56 +274,99 @@ bool swim(Game *g, Food *all, int ms, MotionInput motion) {
     bool changed = false;
     all->cooldown = clamp(all->cooldown - ms, 0, 3000);
     bool busy[SPECIES] = {0};
-    for (int k = 0; k < 5; k++) {
+    memset(all->jaw,0,sizeof all->jaw);
+    // Reserve ongoing bites before assigning new targets. Pet indices can change
+    // on storage or exchange, so a bite belongs to a persistent pet ID.
+    for (int k=0;k<FOOD_BATCHES;k++) {
+        Serving *food=&all->batch[k];
+        if (!food->active) continue;
+        for (int j=0;j<GRAINS;j++) {
+            Grain *z=&food->grain[j];
+            if (!z->live || !z->eater) continue;
+            int i=0;
+            while (i<a->count && g->pet[i].uid!=z->eater) i++;
+            if (i==a->count) {
+                z->eater=0;
+                z->bite_ms=0;
+                z->x=z->start_x;
+                z->y=z->start_y;
+                continue;
+            }
+            busy[i]=true;
+            FishInstance *f=&a->fish[i];
+            f->activity=REST;
+            f->remaining=350;
+            z->bite_ms+=ms;
+            if (z->bite_ms>=BITE_MS) {
+                eat(g,food,&g->pet[i]);
+                changed=true;
+                z->live=false;
+                continue;
+            }
+            int open=sine_mdeg(z->bite_ms*180000/BITE_MS)/64;
+            all->jaw[i]=open;
+            int mx,my;
+            mouth_position(f,open,&mx,&my);
+            float t=(float)z->bite_ms/BITE_MS;
+            float pull=t*t*(3.f-2.f*t);
+            z->x=z->start_x+(int)lroundf((mx-z->start_x)*pull);
+            z->y=z->start_y+(int)lroundf((my-z->start_y)*pull);
+        }
+    }
+    for (int k = 0; k < FOOD_BATCHES; k++) {
         Serving *food = all->batch + k;
-        if (!food->left)
-            continue;
-        int prev = food->left;
-        food->left = clamp(prev - ms, 0, 15000);
-        int live = 0;
+        if (!food->active) continue;
+        food->age_ms+=ms;
+        food->active=false;
         for (int j = 0; j < GRAINS; j++) {
             Grain *z = food->grain + j;
-            if (!z->live)
-                continue;
-            if (!food->left) {
-                z->live = false;
+            if (!z->live) continue;
+            if (z->eater || food->age_ms<z->delay) {
+                food->active=true;
                 continue;
             }
-            z->y = clamp(z->y + prev / 100 - food->left / 100, 30, TANK_H - 45);
-            int best = 999999, idx = -1;
-            for (int i = 0; i < a->count; i++) {
-                FishInstance *f = a->fish + i;
-                if (busy[i] || g->pet[i].full >= 95 || (f->species == 5 && z->y < 420))
-                    continue;
-                int dx = f->x / UNIT - z->x, dy = f->y / UNIT - z->y;
-                int d = dx * dx + dy * dy;
-                if (d > 300 * 300)
-                    continue;
-                int cost = d + g->pet[i].full * 60;
-                if (cost < best) {
-                    best = cost;
-                    idx = i;
+            if (!z->expires_ms) drift(z,food->age_ms);
+            if (z->expires_ms && food->age_ms>=z->expires_ms) {
+                z->live=false;
+                continue;
+            }
+            food->active=true;
+            int best=INT_MAX, idx=-1;
+            for (int i=0;i<a->count;i++) {
+                FishInstance *f=a->fish+i;
+                if (busy[i] || g->pet[i].full>=95 || (f->species==5 && z->y<420)) continue;
+                int dx=f->x/UNIT-z->x,dy=f->y/UNIT-z->y;
+                int d=dx*dx+dy*dy;
+                if (d>300*300) continue;
+                int cost=d+g->pet[i].full*60;
+                if (cost<best) {
+                    best=cost;
+                    idx=i;
                 }
             }
-            if (idx >= 0) {
-                FishInstance *f = a->fish + idx;
-                busy[idx] = true;
-                int dx = f->x / UNIT - z->x, dy = f->y / UNIT - z->y;
-                if (dx * dx + dy * dy <= (f->margin_x + 8) * (f->margin_x + 8)) {
-                    eat(g, food, g->pet + idx);
-                    z->live = false;
-                    changed = true;
-                    continue;
-                }
-                f->tx = z->x;
-                f->ty = z->y;
-                f->activity = BURST;
-                f->remaining = 500;
+            if (idx<0) continue;
+            FishInstance *f=a->fish+idx;
+            busy[idx]=true;
+            int mx,my;
+            mouth_position(f,0,&mx,&my);
+            int dx=mx-z->x,dy=my-z->y;
+            // The body cannot cross the tank margins. Allow suction toward
+            // the bottom when the fish is directly above a settled pellet.
+            int reach=16+f->scale/12;
+            bool bottom=z->expires_ms && abs(dx)<=reach && f->y/UNIT>=TANK_H-f->margin_y-10;
+            if (bottom || dx*dx+dy*dy<=reach*reach) {
+                z->eater=g->pet[idx].uid;
+                z->start_x=z->x;
+                z->start_y=z->y;
+                f->activity=REST;
+                f->remaining=350;
+            } else {
+                f->tx=z->x;
+                f->ty=z->y;
+                f->activity=BURST;
+                f->remaining=500;
             }
-            live++;
         }
-        if (!live)
-            food->left = 0;
     }
     aquarium_step(a, ms, motion);
     return changed;
