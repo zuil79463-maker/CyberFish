@@ -1,0 +1,437 @@
+#include "render/renderer.h"
+#include "fish/model.h"
+#include <string.h>
+#include <assert.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#else
+#define DMA_ATTR
+#endif
+
+// All geometry and lighting are fixed point. Screen coordinates use four fractional bits.
+typedef struct {
+    int16_t x, y, z, light;
+    uint8_t u, v;
+} Point;
+typedef struct {
+    int left, right;
+} Range;
+enum { BANDS = (HEIGHT + BAND - 1) / BAND };
+enum { POOL_VERTICES = SPECIES * 450, POOL_FACES = SPECIES * 850 };
+static Point points[POOL_VERTICES];
+static uint32_t bands[POOL_FACES];
+
+static DMA_ATTR uint8_t buffers[2][BAND_BYTES];
+static int16_t depth[WIDTH * BAND];
+static unsigned frame_buffer;
+
+static inline int min(int a, int b) { return a < b ? a : b; }
+static inline int max(int a, int b) { return a > b ? a : b; }
+static inline int sn(int phase) { return sine_table[phase & 1023]; }
+static inline int cs(int phase) { return sn(phase + 256); }
+int32_t sine_mdeg(int angle) {
+    int a = (angle % 360000 + 360000) % 360000;
+    return sn((a * 1024 + 180000) / 360000);
+}
+static int phase(uint32_t ms, int rate) { return (uint64_t)ms * rate * 1024 / 1000000 % 1024; }
+typedef struct {
+    const Fish *fish;
+    int angle, brightness, cx, cy, scale, pitch, depth_base, vertex, face;
+    int bend, lead, trail, effort;
+    uint32_t time, visible, clock;
+} Draw;
+// Integrate rotated 16-pixel spine segments once per turning animal. The
+// cross-sections follow the tangent, preserving length and body thickness.
+typedef struct {
+    int x, z, s, c;
+} Joint;
+static void curve_spine(Joint *joint, const Draw *draw, int wave, int amplitude) {
+    joint[0] = (Joint){0, 0, 0, 16384};
+    for (int side = -1; side <= 1; side += 2) {
+        int strength = side < 0 ? -draw->lead : draw->trail;
+        for (int j = 1; j <= 10; j++) {
+            Joint *p = joint + j * side, *prev = p - side;
+            int phase = strength * min(j, 5) / 5;
+            // A travelling wave of tangent angles keeps the backbone length
+            // constant. Small head counter-motion, progressively freer tail.
+            int gain = side < 0 ? -min(j, 4) : min(32, j * j + 2 * j);
+            phase += (gain * amplitude * sn(wave - side * j * 47)) >> 18;
+            p->s = sn(phase);
+            p->c = cs(phase);
+            p->x = prev->x + side * ((prev->c + p->c + 64) >> 7);
+            p->z = prev->z + side * ((prev->s + p->s + 64) >> 7);
+        }
+    }
+}
+static void project(const Draw *draw) {
+    const Fish *fish = draw->fish;
+    int angle = draw->angle, brightness = draw->brightness;
+    uint32_t ms = draw->time;
+    int sy = sine_mdeg(angle), cy = sine_mdeg(angle + 90000);
+    int wave = phase(ms, fish->tail_rate), flap = phase(ms, fish->fin_rate);
+    uint32_t clock = draw->scale == UNIT ? ms : draw->clock;
+    int breathe = sn(phase(clock, fish->breath_rate)), float_t = phase(clock, 210);
+    int amplitude = draw->scale == UNIT ? 38 : min(46, draw->effort / 3 + 3);
+    int pitch = sn(float_t + 200) * 572 >> 14, bob = sn(float_t) * 80 >> 14;
+    int swim = sn(phase(ms, 135)) * 440 >> 14;
+    pitch += draw->pitch;
+    Joint spine[21];
+    bool curved = draw->scale != UNIT && fish->motion != JELLY && fish->motion != TURTLE &&
+                  fish->motion != SEAHORSE;
+    if (curved) {
+        int stroke = min(38, draw->effort / 4);
+        if (fish->motion == FAN_WING)
+            stroke = stroke * 2 / 3;
+        if (fish->motion == HALFMOON)
+            stroke = stroke * 3 / 4;
+        int follow = min(256, 2 * (abs(draw->lead) + abs(draw->trail)));
+        curve_spine(spine + 10, draw, wave, stroke * (256 - follow) / 256);
+        // No extra vertical oscillator during forward travel.
+        bob = bob * max(0, 100 - draw->effort) / 150;
+        pitch = draw->pitch + (pitch - draw->pitch) / 4;
+    }
+    for (int i = 0; i < fish->vertices; i++) {
+        const Vertex *v = fish->points + i;
+        int x = v->x, y = v->y, z = v->z, side = z < 0 ? -1 : 1;
+        int beat = wave - (x + 528) / 12;
+        int nx = v->nx, ny = v->ny, nz = v->nz;
+        switch (fish->motion) {
+        case JELLY: {
+            int pulse = sn(wave);
+            x += x * pulse >> 17;
+            z += z * pulse >> 17;
+            y -= (y + 480) * pulse >> 18;
+            x += v->flap * sn(wave - y / 5) >> 13;
+            z += v->flap * cs(wave - y / 5) >> 14;
+            break;
+        }
+        case TURTLE:
+            if (v->gill) {
+                // Keep each paddle on one stroke phase even where its tip crosses x=0.
+                bool fore = v->gill == 255;
+                int stroke = flap + (fore ? 0 : 220) - v->flap / 4;
+                y += v->flap * sn(stroke) >> (fore ? 13 : 15);
+                x += v->flap * cs(stroke) >> (fore ? 14 : 15);
+                z -= side * ((v->flap * sn(stroke)) >> 15);
+            } else if (x < -1350) {
+                y += (x + 1350) * breathe >> 18;
+            }
+            break;
+        case SEAHORSE:
+            z += v->flap * sn(flap - y / 4) >> 14;
+            if (y > 640) {
+                int curl = wave - y / 8;
+                x += (y - 640) * sn(curl) >> 17;
+                y += (y - 640) * cs(curl) >> 18;
+            }
+            break;
+        default:
+            if (fish->motion == FAN_WING && v->flap) {
+                int sweep = flap - v->flap - v->u * 2;
+                y += v->flap * sn(sweep) >> 15;
+                z += side * ((v->flap * cs(sweep)) >> 15);
+            }
+            if (fish->motion == HALFMOON && v->v >= FIN_ROW && v->v < EYE_ROW) {
+                int reach = v->v - FIN_ROW;
+                int ripple = beat - 4 * reach + y / 8;
+                int flutter = flap + 6 * v->u - 5 * reach;
+                z += reach * (sn(ripple) + (sn(flutter) >> 2)) >> 13;
+                y += reach * (cs(ripple) + (cs(flutter) >> 1)) >> 14;
+                x += reach * sn(flutter) >> 15;
+            }
+            if (fish->motion == VEIL && v->v >= FIN_ROW && v->v < EYE_ROW) {
+                int reach = v->v - FIN_ROW;
+                int ripple = beat + y / 6 - 2 * reach;
+                z += reach * sn(ripple) >> 12;
+                y += reach * cs(ripple) >> 14;
+            }
+            if (!curved) {
+                z += (v->bend * sn(beat) * amplitude) >> 18;
+                x -= (v->bend * (16384 - cs(beat * 2)) * ((amplitude + 2) / 10)) >> 18;
+                nx -= ((v->nz * v->bend * sn(beat)) >> 24);
+            }
+            z += side * ((v->gill * breathe + v->flap * sn(flap) * 10) >> 18);
+            x -= (v->flap * sn(flap) * 5) >> 18;
+            y += (v->flap * cs(flap) * 4) >> 18;
+        }
+        if (curved) {
+            int idx = max(-10, min(9, x >> 8)), t = x - idx * 256;
+            const Joint *l = spine + 10 + idx, *r = l + 1;
+            int s = l->s + (((r->s - l->s) * t) >> 8);
+            int c = l->c + (((r->c - l->c) * t) >> 8);
+            int center_x = l->x + (((r->x - l->x) * t) >> 8);
+            int center_z = l->z + (((r->z - l->z) * t) >> 8);
+            x = center_x - ((s * z) >> 14);
+            z = center_z + ((c * z) >> 14);
+            int normal_x = (nx * c - nz * s) >> 14;
+            nz = (nx * s + nz * c) >> 14;
+            nx = normal_x;
+        }
+        if (draw->bend && fish->motion != JELLY) {
+            // Bank toward the turn without bending a turtle shell or upright seahorse.
+            int bank = draw->bend * (curved ? 6 : 4);
+            int old_y = y;
+            y -= z * bank >> 14;
+            z += old_y * bank >> 14;
+        }
+        if (curved) {
+            // Rotate the whole section with the climb, rather than shearing it.
+            int old_x = x, cosine = 16384 - ((pitch * pitch) >> 15);
+            x = (old_x * cosine - y * pitch) >> 14;
+            y = (old_x * pitch + y * cosine) >> 14;
+        } else
+            y += x * pitch >> 14;
+        int px = (x * cy + z * sy) >> 14, pz = (z * cy - x * sy) >> 14;
+        // Weak perspective from a camera 900 pixels from the rotation axis.
+        int scale = (14400 << 14) / (14400 - pz);
+        Point *p = &points[draw->vertex + i];
+        p->x = draw->cx + ((((px * scale) >> 14) * draw->scale) >> 8);
+        p->y = draw->cy + (((bob + ((y * scale) >> 14)) * draw->scale) >> 8);
+        p->z = draw->depth_base + pz;
+        if (draw->scale == UNIT)
+            p->x -= swim;
+        else
+            p->z = draw->depth_base + (pz >> 2);
+        p->u = v->u;
+        p->v = v->v;
+        int lx = (nx * cy + nz * sy) >> 14, lz = (nz * cy - nx * sy) >> 14;
+        int diffuse = (-lx * 40 - ny * 81 + lz * 89) >> 7;
+        int spec = max(0, (-lx * 21 - ny * 47 + lz * 116) >> 7);
+        int rim = max(0, 48 - lz);
+        // Lift shadows and roll off highlights to keep the scale detail.
+        int light = 175 + max(-40, diffuse) + min(45, rim);
+        if (light > 216)
+            light = 216 + (light - 216) / 2;
+        light += max(0, spec - 113) * 3;
+        if (fish->motion == JELLY)
+            light = 236 + (light >> 4);
+        else if (v->v >= EYE_ROW)
+            light = 256;
+        else if (v->v >= FIN_ROW)
+            light = 237 + (lz < 0 ? -lz : lz) / 7;
+        p->light = min(256, light) * brightness >> 8;
+    }
+}
+
+typedef struct {
+    int x, z, u, v, l;
+} Edge;
+// Intersect a triangle edge with a scanline at the pixel center.
+static inline Edge intersect(const Point *a, const Point *b, int y) {
+    int f = ((y - a->y) << 15) / (b->y - a->y);
+    return (Edge){a->x + (((b->x - a->x) * f) >> 15), a->z * 256 + (((b->z - a->z) * f) >> 7),
+                  a->u * 65536 + (b->u - a->u) * f * 2, a->v * 65536 + (b->v - a->v) * f * 2,
+                  a->light * 256 + (((b->light - a->light) * f) >> 7)};
+}
+static inline void span(Edge a, Edge b, int row, int lo, int hi, const Fish *model, uint8_t *rgb,
+                        bool fin) {
+    if (a.x > b.x) {
+        Edge swap = a;
+        a = b;
+        b = swap;
+    }
+    int start = max(lo, (a.x + 7) >> 4), end = min(hi, (b.x + 7) >> 4);
+    if (start >= end)
+        return;
+    int w = b.x - a.x;
+    int du = (b.u - a.u) * 16 / w, dv = (b.v - a.v) * 16 / w;
+    int dz = (b.z - a.z) * 16 / w, dl = (b.l - a.l) * 16 / w;
+    int offset = start * 16 + 8 - a.x;
+    int u = a.u + ((offset * du) >> 4) + 32768, v = a.v + ((offset * dv) >> 4) + 32768;
+    int z = a.z + ((offset * dz) >> 4), l = a.l + ((offset * dl) >> 4);
+    int index = row * (hi - lo) + start - lo;
+    uint8_t *dst = rgb + index * 3;
+    int16_t *d = depth + index;
+    for (int x = start; x < end; x++, u += du, v += dv, z += dz, l += dl, dst += 3, d++) {
+        if ((z >> 8) <= *d)
+            continue;
+        int uv = (v >> 16) * STRIDE + (u >> 16);
+#ifndef ESP_PLATFORM
+        assert((u >> 16) >= 0 && (u >> 16) < STRIDE);
+        assert((v >> 16) >= 0 && (v >> 16) < 256);
+#endif
+        unsigned pixel = model->texture[uv];
+        unsigned c = ((pixel & 0xf800) << 8) | ((pixel & 0x7e0) << 5) | ((pixel & 31) << 3);
+        c |= ((c >> 5) & 0x070007) | ((c >> 6) & 0x0300);
+        *d = z >> 8;
+        unsigned light = l >> 8;
+        unsigned r = ((c >> 16) & 255) * light >> 8, g = ((c >> 8) & 255) * light >> 8,
+                 blue = (c & 255) * light >> 8;
+        if (fin) {
+            unsigned alpha = model->motion == JELLY ? 177 : ((u >> 16) / 64 == 2 ? 207 : 235);
+            if (model->motion == HALFMOON)
+                alpha = ((u >> 16) / 64 == 2 ? 185 : 247) - ((v >> 16) - FIN_ROW) / 2;
+            unsigned inv = 256 - alpha;
+            r = (r * alpha + dst[0] * inv) >> 8;
+            g = (g * alpha + dst[1] * inv) >> 8;
+            blue = (blue * alpha + dst[2] * inv) >> 8;
+        }
+        dst[0] = r;
+        dst[1] = g;
+        dst[2] = blue;
+    }
+}
+static void triangle(const Point *a, const Point *b, const Point *c, int top, int bottom, Range box,
+                     const Fish *model, uint8_t *rgb, bool fin) {
+    const Point *tmp;
+    if (a->y > b->y) {
+        tmp = a;
+        a = b;
+        b = tmp;
+    }
+    if (b->y > c->y) {
+        tmp = b;
+        b = c;
+        c = tmp;
+    }
+    if (a->y > b->y) {
+        tmp = a;
+        a = b;
+        b = tmp;
+    }
+    int y0 = max(top, (a->y + 7) >> 4), y1 = min(bottom, (c->y + 7) >> 4);
+    for (int y = y0; y < y1; y++) {
+        int sample = y * 16 + 8;
+        Edge left = intersect(a, c, sample);
+        Edge right = sample < b->y ? intersect(a, b, sample) : intersect(b, c, sample);
+        span(left, right, y - top, box.left, box.right, model, rgb, fin);
+    }
+}
+// Each bit is a 16-pixel column in one 12-line DMA band.
+static uint32_t previous[BANDS];
+static bool was_tank;
+void reset_damage(void) {
+    memset(previous, 0, sizeof previous);
+    was_tank = false;
+}
+static void scene(Draw *list, int count, bool tank, WriteBand write) {
+    uint32_t dirty[BANDS] = {0};
+    int vertices = 0, faces = 0;
+    for (int n = 0; n < count; n++) {
+        Draw *d = list + n;
+        const Fish *m = d->fish;
+        d->vertex = vertices;
+        d->face = faces;
+        vertices += m->vertices;
+        faces += m->triangles;
+        assert(vertices <= POOL_VERTICES && faces <= POOL_FACES);
+        project(d);
+        const Point *base = points + d->vertex;
+        for (int i = 0; i < m->triangles; i++) {
+            const Face *f = m->faces + i;
+            const Point *a = base + f->a, *b = base + f->b, *c = base + f->c;
+            uint32_t mask = 0;
+            bands[d->face + i] = 0;
+            if (i < m->opaque && (b->x - a->x) * (c->y - a->y) <= (b->y - a->y) * (c->x - a->x))
+                continue;
+            int left = max(0, min(a->x, min(b->x, c->x)) >> 8);
+            int right = min(WIDTH / 16 - 1, max(a->x, max(b->x, c->x)) >> 8);
+            if (left > right)
+                continue;
+            uint32_t columns = (2u << right) - (1u << left);
+            int first = max(0, min(a->y, min(b->y, c->y)) / (16 * BAND));
+            int end = min(BANDS - 1, max(a->y, max(b->y, c->y)) / (16 * BAND));
+            for (int j = first; j <= end; j++) {
+                dirty[j] |= columns;
+                mask |= 1u << j;
+            }
+            bands[d->face + i] = mask;
+            d->visible |= mask;
+        }
+    }
+    for (int j = 0; j < BANDS; j++) {
+        uint32_t columns = previous[j] | dirty[j];
+        previous[j] = dirty[j];
+        // Erase the single-fish label once on entry.
+        if (tank && !was_tank && (j + 1) * BAND > 282)
+            columns |= 0x3fff00;
+        while (columns) {
+            int left = __builtin_ctz(columns), right = left + 1;
+            while (columns & (1u << right))
+                right++;
+            columns &= ~((1u << right) - 1);
+            Range box = {16 * left, 16 * right};
+            int top = j * BAND, h = min(BAND, HEIGHT - top), w = box.right - box.left;
+            uint8_t *rgb = buffers[frame_buffer++ & 1];
+            memset(depth, 0, w * h * sizeof *depth);
+            memset(rgb, 0, w * h * 3);
+            for (int n = 0; n < count; n++) {
+                const Draw *d = list + n;
+                if (!(d->visible & (1u << j)))
+                    continue;
+                const Fish *m = d->fish;
+                const Point *base = points + d->vertex;
+                for (int i = 0; i < m->triangles; i++) {
+                    if (!(bands[d->face + i] & (1u << j)))
+                        continue;
+                    const Face *f = m->faces + i;
+                    triangle(base + f->a, base + f->b, base + f->c, top, top + h, box, m, rgb,
+                             i >= m->opaque);
+                }
+            }
+            write(box.left, top, w, h, rgb);
+        }
+    }
+    was_tank = tank;
+}
+
+void render_aquarium(const Aquarium *tank, WriteBand write) {
+    Draw list[SPECIES];
+    int count = 0;
+    for (int i = 0; i < SPECIES; i++) {
+        const FishInstance *f = tank->fish + i;
+        int x = (f->x - tank->camera.x) >> 4, y = (f->y - tank->camera.y) >> 4;
+        int r = (f->radius + 12) * 16;
+        if (x < -r || x > WIDTH * 16 + r || y < -r || y > HEIGHT * 16 + r)
+            continue;
+        int n = count++;
+        while (n && list[n - 1].depth_base > f->z) {
+            list[n] = list[n - 1];
+            n--;
+        }
+        list[n] = (Draw){.fish = tank_models + i,
+                         .cx = x,
+                         .cy = y,
+                         .time = f->animation,
+                         .clock = f->clock,
+                         .bend = f->bend,
+                         .lead = f->lead,
+                         .trail = f->trail,
+                         .effort = f->effort,
+                         .scale = f->scale,
+                         .angle = f->yaw,
+                         .pitch = f->pitch,
+                         .brightness = 245 + f->z / 5500,
+                         .depth_base = f->z};
+    }
+    // Far to near for alpha blending. Keep separate depth intervals for each swimmer.
+    for (int n = 0; n < count; n++)
+        list[n].depth_base = 1024 + 2048 * n;
+    scene(list, count, true, write);
+}
+
+void render_fish(int species, int angle, uint32_t ms, int brightness, WriteBand write) {
+    assert(species >= 0 && species < SPECIES);
+    const uint8_t *entry = catalog + offsets[species];
+    Draw one = {.fish = models + species,
+                .angle = angle,
+                .time = ms,
+                .brightness = brightness,
+                .scale = UNIT,
+                .cx = WIDTH * 8,
+                .cy = HEIGHT * 8,
+                .depth_base = 4096};
+    scene(&one, 1, false, write);
+    for (int y = 0; y < 28; y += BAND) {
+        int rows = min(BAND, 28 - y);
+        uint8_t *rgb = buffers[frame_buffer++ & 1];
+        for (int i = 0; i < rows * 208; i++) {
+            int alpha = entry[2 + y * 208 + i] * brightness;
+            for (int k = 0; k < 3; k++)
+                rgb[3 * i + k] = alpha * 230 >> 16;
+        }
+        write(136, 282 + y, 208, rows, rgb);
+    }
+}
