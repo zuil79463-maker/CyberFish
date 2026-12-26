@@ -276,7 +276,7 @@ static void focus_pet(void) {
 
 enum { PANEL_MS=340 };
 static struct {
-    HBITMAP previous;
+    HDC previous;
     int source;
     uint64_t start;
     bool active, entering;
@@ -450,6 +450,8 @@ static void frame(HWND w) {
     dirty |= step_tank(ms,(MotionInput){x,y,true});
     if (dirty || now >= save_at)
         save();
+    // A minimized tank still ages and consumes food, but needs no raster pass.
+    if (page==TANK && !preview.active && IsIconic(w)) return;
     if (preview.active) {
         update_preview(ms);
         if (preview.active) {
@@ -1222,6 +1224,25 @@ static HFONT font(int h, int bold) {
     return CreateFontW(-h, 0, 0, 0, bold, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0,
                        L"Microsoft YaHei UI");
 }
+// Persistent logical-resolution buffers. Resize only changes the destination
+// rectangle. Keep the last complete gallery/menu frame for reverse motion.
+typedef struct { HDC dc; HBITMAP bitmap; HGDIOBJ original; } PaintSurface;
+static PaintSurface surfaces[3];
+static void release_surface(PaintSurface *s) {
+    if (s->original) SelectObject(s->dc,s->original);
+    if (s->bitmap) DeleteObject(s->bitmap);
+    if (s->dc) DeleteDC(s->dc);
+    *s=(PaintSurface){0};
+}
+static HDC surface_dc(int slot,HDC dst) {
+    PaintSurface *s=&surfaces[slot];
+    if (s->dc) return s->dc;
+    s->dc=CreateCompatibleDC(dst);
+    s->bitmap=CreateCompatibleBitmap(dst,960,640);
+    if (s->dc && s->bitmap) s->original=SelectObject(s->dc,s->bitmap);
+    if (!s->original) release_surface(s);
+    return s->dc;
+}
 static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     int x = (GET_X_LPARAM(lp) - left) * 960 / width, y = (GET_Y_LPARAM(lp) - top) * 640 / height;
     switch (msg) {
@@ -1236,7 +1257,12 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         SetTimer(w, 1, 16, NULL);
         return 0;
     case WM_TIMER:
-        if ((page==TANK && !IsIconic(w)) || panel.active || effects_active() || slide_left || (down && stage_page(page)) || preview.active || transitioning || sheet_visible() || demo.active || GetTickCount64() - last >= 45) frame(w);
+        if (page==TANK && !preview.active && IsIconic(w)) {
+            if (GetTickCount64()-last>=80) frame(w);
+        } else if (page==TANK || panel.active || effects_active() || slide_left ||
+                   (down && stage_page(page)) || preview.active || transitioning ||
+                   sheet_visible() || demo.active || GetTickCount64()-last>=45)
+            frame(w);
         return 0;
     case WM_SIZE:
         width = max(3, min((int)LOWORD(lp), (int)HIWORD(lp) * 3 / 2));
@@ -1416,23 +1442,25 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(w, &ps);
-        screen = CreateCompatibleDC(dc);
-        HBITMAP bmp = CreateCompatibleBitmap(dc, 960, 640);
-        HGDIOBJ old = SelectObject(screen, bmp);
+        HDC prior=screen;
+        int slot=panel.previous && panel.previous==surfaces[0].dc ? 1 : 0;
+        HDC live=surface_dc(slot,dc);
+        if (!live) {
+            EndPaint(w,&ps);
+            return 0;
+        }
+        screen=live;
+        int state=SaveDC(screen);
         draw();
-        HDC output=screen, composite=NULL, source=NULL;
-        HBITMAP mixed=NULL;
-        HGDIOBJ old_mix=NULL,old_source=NULL;
+        if (state) RestoreDC(screen,state);
+        screen=prior;
+        HDC output=live;
         uint64_t elapsed=GetTickCount64()-panel.start;
         if (panel.active && elapsed>=PANEL_MS) panel.active=false;
         if (panel.active) {
-            composite=CreateCompatibleDC(dc);
-            source=CreateCompatibleDC(dc);
-            mixed=CreateCompatibleBitmap(dc,960,640);
-            if (composite && source && mixed) {
-                old_mix=SelectObject(composite,mixed);
-                old_source=SelectObject(source,panel.previous);
-                panel_frame(composite,screen,source,(int)elapsed);
+            HDC composite=surface_dc(2,dc);
+            if (composite) {
+                panel_frame(composite,live,panel.previous,(int)elapsed);
                 output=composite;
             } else panel.active=false;
         }
@@ -1442,29 +1470,19 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             FillRect(dc, &ps.rcPaint, GetStockObject(BLACK_BRUSH));
             RestoreDC(dc, -1);
         }
-        StretchBlt(dc, left, top, width, height, output, 0, 0, 960, 640, SRCCOPY);
-        if (old_source) SelectObject(source,old_source);
-        if (old_mix) SelectObject(composite,old_mix);
-        if (source) DeleteDC(source);
-        if (composite) DeleteDC(composite);
-        if (mixed) DeleteObject(mixed);
-        SelectObject(screen,old);
+        if (width==960 && height==640)
+            BitBlt(dc,left,top,960,640,output,0,0,SRCCOPY);
+        else
+            StretchBlt(dc,left,top,width,height,output,0,0,960,640,SRCCOPY);
         if (!panel.active) {
-            if (panel.previous) DeleteObject(panel.previous);
-            panel.previous=NULL;
-            if (page==GALLERY || subpage(page)) {
-                panel.source=page;
-                panel.previous=bmp;
-                bmp=NULL;
-            }
+            panel.previous=(page==GALLERY || subpage(page))?live:NULL;
+            panel.source=page;
         }
-        if (bmp) DeleteObject(bmp);
-        DeleteDC(screen);
         EndPaint(w, &ps);
         return 0;
     }
     case WM_DESTROY:
-        if (panel.previous) DeleteObject(panel.previous);
+        for (int i=0;i<3;i++) release_surface(&surfaces[i]);
         panel.previous=NULL;
         save();
         DeleteObject(normal);

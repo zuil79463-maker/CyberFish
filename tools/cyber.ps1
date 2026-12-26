@@ -10,10 +10,12 @@ $common=@('-O2','-std=c11','-Wall','-Wextra','-Werror','-Imain','-Itools','main/
 if ($LASTEXITCODE) { throw 'CyberFishTest failed' }
 & $Compiler @common tools/cyber.c -mwindows -lgdi32 -lmsimg32 -static -o build-host/CyberFish.exe
 if ($LASTEXITCODE) { throw 'CyberFish failed' }
-& $Compiler @common tests/ui_check.c -lgdi32 -lmsimg32 -o build-host/ui_check.exe
-if ($LASTEXITCODE) {throw 'UI test compile failed'}
-& .\build-host\ui_check.exe
-if ($LASTEXITCODE) {throw 'UI test failed'}
+foreach ($test in @('ui_check','paint_check')) {
+ & $Compiler @common "tests/$test.c" -lgdi32 -lmsimg32 -o "build-host/$test.exe"
+ if ($LASTEXITCODE) {throw "$test compile failed"}
+ & ".\build-host\$test.exe"
+ if ($LASTEXITCODE) {throw "$test failed"}
+}
 foreach ($test in @('game_check','check','forage')) {
  & $Compiler @common "tests/$test.c" -o "build-host/$test.exe"
  if ($LASTEXITCODE) {throw "$test compile failed"}
