@@ -1,6 +1,9 @@
 #pragma once
 #include "game.h"
 #include <stdio.h>
+#include <stddef.h>
+_Static_assert(sizeof(Pet)==104 && offsetof(Pet,slept)==100,"v4 Windows pet layout");
+#define LEGACY_SIZE offsetof(Game,incubation)
 #include <wchar.h>
 #include <windows.h>
 typedef struct {
@@ -45,8 +48,9 @@ static int64_t migrate_xp(int64_t old, unsigned version) {
         // Advance the source curve independently of the current curve.
         if (version == 1) old_cost += 5;
         else if (version == 2) old_cost *= 2;
-        else old_cost = (3 * old_cost + 1) / 2;
-        cost = next_xp_cost(cost);
+        else if (version == 3) old_cost = (3 * old_cost + 1) / 2;
+        else old_cost = next_xp_cost(old_cost);
+        if (lv < FLAT_LEVEL) cost = next_xp_cost(cost);
     }
     return total + old;
 }
@@ -79,7 +83,7 @@ static uint32_t checksum(const void *g, size_t size) {
     return ~crc;
 }
 static bool read_save(const wchar_t *path, Game *g) {
-    Snapshot s;
+    Snapshot s={0};
     FILE *fp = _wfopen(path, L"rb");
     if (!fp)
         return false;
@@ -90,13 +94,23 @@ static bool read_save(const wchar_t *path, Game *g) {
         ok = fread(&legacy, sizeof legacy, 1, fp) == 1 && fgetc(fp) == EOF &&
              s.crc == checksum(&legacy, sizeof legacy) && migrate_game(&s.game, &legacy);
     } else {
-        ok = ok && (s.version >= 2 && s.version <= 4) && fread(&s.game, sizeof s.game, 1, fp) == 1 &&
-             fgetc(fp) == EOF && s.crc == checksum(&s.game, sizeof s.game) && game_valid(&s.game);
-        if (ok && s.version < 4) {
-            for (int i = 0; i < s.game.tank.count + s.game.stored; ++i)
-                s.game.pet[i].xp = migrate_xp(s.game.pet[i].xp, s.version);
-        }
+        size_t bytes=s.version<5 ? LEGACY_SIZE : s.version==5 ? offsetof(Game,meal) : sizeof(Game);
+        ok=ok && s.version>=2 && s.version<=6 && fread(&s.game,bytes,1,fp)==1 &&
+           fgetc(fp)==EOF && s.crc==checksum(&s.game,bytes);
+        if (ok && s.version<5)
+            for (int i=0;i<PETS;i++) s.game.pet[i].slept=0;
+        ok=ok && game_valid(&s.game);
+        if (ok && s.version<5)
+            for (int i=0;i<s.game.tank.count+s.game.stored;i++)
+                s.game.pet[i].xp=migrate_xp(s.game.pet[i].xp,s.version);
     }
+    if (ok && s.version<5) {
+        s.game.legacy_grace=1;
+        if (s.game.hatch) s.game.incubation=DAY;
+        for (int i=0;i<s.game.tank.count;i++) refresh_pet(&s.game,i);
+    }
+    if (ok && s.version<6 && !s.game.stock[0])
+        s.game.meal=s.game.stock[1]?1:s.game.stock[2]?2:0;
     fclose(fp);
     if (ok)
         *g = s.game;
@@ -105,7 +119,7 @@ static bool read_save(const wchar_t *path, Game *g) {
 static bool write_save(const Game *g) {
     if (!game_valid(g))
         return false;
-    Snapshot s = {.version = 4, .game = *g};
+    Snapshot s = {.version = 6, .game = *g};
     s.crc = checksum(&s.game, sizeof s.game);
     FILE *fp = _wfopen(tempfile, L"wb");
     if (!fp)

@@ -282,6 +282,24 @@ void aquarium_step(Aquarium *a, int ms, MotionInput input) {
     for (int slot = 0; slot < a->count; slot++) {
         FishInstance *f = a->fish + slot;
         int i = f->species;
+        if (!f->pace) {
+            // Ease into a slow descent, then follow the floating target.
+            // Keeping the live position and ramp on the fish also preserves
+            // a half-finished descent across save/load.
+            f->clock+=ms;
+            f->animation+=ms/4;
+            if (f->arc) steer(a,slot,0,ms,false);
+            f->effort=approach(f->effort,0,ms/5);
+            f->remaining=limit(f->remaining-ms,0,1000);
+            int phase=(int)(f->clock%6000)*60+(int)(f->uid%8)*45000;
+            f->ty=TANK_H-f->margin_y-24;
+            int target=f->ty*UNIT+6*UNIT*sine_mdeg(phase)/16384;
+            int speed=limit(abs(target-f->y)/2,7*UNIT,24*UNIT);
+            int step=(int)((int64_t)speed*ms*(1000-f->remaining)/1000000);
+            f->y=approach(f->y,target,step);
+            f->pitch=approach(f->pitch,1800*sine_mdeg(phase+90000)/16384,ms*4);
+            continue;
+        }
         int x = f->x / UNIT, y = f->y / UNIT;
         f->remaining -= ms;
         if (!f->arc &&

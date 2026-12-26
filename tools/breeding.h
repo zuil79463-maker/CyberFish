@@ -1,6 +1,6 @@
 #pragma once
 // All coordinates are in the simulator's 960 x 640 logical viewport.
-enum { LIST_TOP=388, LIST_END=620, CARD_W=286, CARD_H=108, ROW_H=120, ICON=72 };
+enum { LIST_TOP=388, LIST_END=620, CARD_W=286, CARD_H=108, ROW_H=120 };
 static int scroll_limit(void) {
     return max(0, ((g.tank.count+2)/3)*ROW_H-12-(LIST_END-LIST_TOP));
 }
@@ -21,9 +21,9 @@ static int card_at(int x,int y) {
     return i;
 }
 
-// Render each species once, cropping the live mesh to fit a circular portrait.
-static void portrait(int kind,int x,int y) {
-    static DWORD icons[SPECIES][ICON][ICON];
+enum { ICON=72 };
+static DWORD icons[SPECIES][ICON][ICON];
+static void cache_icon(int kind) {
     static bool ready[SPECIES];
     if (!ready[kind]) {
         memset(preview_mesh,0,sizeof preview_mesh);
@@ -44,16 +44,27 @@ static void portrait(int kind,int x,int y) {
                 int u=i-36,v=j-36;
                 int sx=(int)lroundf((l+r)*.5f+u*scale), sy=(int)lroundf((t+b)*.5f+v*scale);
                 DWORD pixel=(unsigned)sx<WIDTH && (unsigned)sy<HEIGHT ? preview_mesh[sy][sx] : 0;
-                icons[kind][j][i]=pixel ? pixel : (u*u+v*v>1156 ? 0x275065 : 0x091e30);
+                icons[kind][j][i]=pixel;
             }
         ready[kind]=true;
     }
+}
+
+static void portrait(int kind,int x,int y) {
+    cache_icon(kind);
+    DWORD face[ICON][ICON];
+    for (int j=0;j<ICON;j++)
+        for (int i=0;i<ICON;i++) {
+            int u=i-36,v=j-36;
+            DWORD pixel=icons[kind][j][i];
+            face[j][i]=pixel ? pixel : (u*u+v*v>1156 ? 0x275065 : 0x091e30);
+        }
     BITMAPINFO bi={.bmiHeader={.biSize=sizeof(BITMAPINFOHEADER),.biWidth=ICON,.biHeight=-ICON,
                                .biPlanes=1,.biBitCount=32}};
     int state=SaveDC(screen);
     HRGN circle=CreateEllipticRgn(x,y,x+ICON,y+ICON);
     ExtSelectClipRgn(screen,circle,RGN_AND);
-    SetDIBitsToDevice(screen,x,y,ICON,ICON,0,0,0,ICON,icons[kind],&bi,DIB_RGB_COLORS);
+    SetDIBitsToDevice(screen,x,y,ICON,ICON,0,0,0,ICON,face,&bi,DIB_RGB_COLORS);
     RestoreDC(screen,state);
     DeleteObject(circle);
 }
@@ -81,10 +92,11 @@ static void draw_pairing(void) {
     bool busy=g.hatch!=0;
     bool paired=!busy && pairing.slot[0]>=0 && pairing.slot[1]>=0;
     const char *error=paired ? breeding_error(&g,pairing.slot[0],pairing.slot[1]) : NULL;
+    BreedRule rule=paired ? breed_rule(g.pet+pairing.slot[0],g.pet+pairing.slot[1]) : (BreedRule){0};
     COLORREF warning=RGB(255,177,114);
     COLORREF link=RGB(49,91,110), panel=RGB(13,29,43);
     label(38,84,890,35,small,muted,false,
-          L"同种两只    ·    %d 级且满 14 天    ·    健康至少 70    ·    50 金币",BREED_LEVEL);
+          L"同种两只    ·    %d 级且满 %d 天    ·    健康至少 70    ·    按较高等级计费",BREED_LEVEL,BREED_AGE);
     rect(36,122,886,220,panel,24);
     int hover=pairing.drag>=0 ? slot_at(pairing.x,pairing.y) : -1;
     for (int k=0;k<2;k++) {
@@ -114,11 +126,15 @@ static void draw_pairing(void) {
     pair_line(466,232,594,232,busy?mint:link);
     rect(459,225,14,14,busy?mint:muted,14);
     label(410,141,181,36,small,muted,true,busy?L"剩余时间":L"孵化时间");
-    int64_t seconds=busy?max(0LL,g.hatch-g.stamp):DAY;
+    int64_t seconds=busy?max(0LL,g.hatch-g.stamp):rule.hours*3600;
     if (error)
         label(412,173,177,42,normal,warning,true,L"无法孵化");
+    else if (!busy && !paired)
+        label(412,173,177,42,normal,muted,true,L"—");
     else
         label(412,173,177,42,normal,mint,true,L"%02lld:%02lld:%02lld",seconds/3600,seconds/60%60,seconds%60);
+    if (paired)
+        label(419,255,170,42,normal,RGB(255,205,104),true,L"%d 金币",rule.fee);
     rect(596,139,298,186,RGB(18,42,57),22);
     // The spotted egg brightens once both parents are accepted.
     int bob=busy?(int)(3*sinf((float)(now%3000)*.0020944f)):0;
@@ -132,22 +148,30 @@ static void draw_pairing(void) {
     if (error) {
         WCHAR reason[64];
         MultiByteToWideChar(CP_UTF8,0,error,-1,reason,64);
-        RECT area={712,210,888,278};
+        RECT area={712,164,888,221};
         SelectObject(screen,small);
         SetTextColor(screen,warning);
         DrawTextW(screen,reason,-1,&area,DT_WORDBREAK|DT_NOPREFIX);
-    } else {
-        label(712,175,170,42,normal,busy?mint:white,false,
-              busy?L"孵化中":paired?L"可以孵化":L"等待配对");
-        label(712,219,170,38,small,muted,false,
-              busy?species[g.embryo]:paired?L"重新拖入以开始":L"配对成功后孵化");
+    } else if (busy) {
+        label(712,175,170,42,normal,mint,false,L"孵化中");
+        label(712,219,170,38,small,muted,false,L"%ls",species[g.embryo]);
         rect(713,270,149,7,navy,6);
-        int progress=busy?(int)((DAY-seconds)*149/DAY):0;
+        int duration=max(1,g.incubation);
+        int progress=(int)((duration-seconds)*149/duration);
         if (progress>0) rect(713,270,min(progress,149),7,mint,6);
+    } else {
+        label(712,168,174,42,normal,paired?mint:white,true,paired?L"配对成功":L"等待配对");
+    }
+    if (!busy) {
+        if (paired && !error) button(712,229,166,24,L"开始繁殖",true);
+        else {
+            rect(712,229,166,54,RGB(26,48,68),16);
+            label(712,229,166,54,normal,muted,true,L"开始繁殖");
+        }
     }
     label(38,344,210,40,normal,white,false,L"在缸宠物   %d",g.tank.count);
     label(243,344,676,40,small,muted,false,busy?L"孵化完成后，幼体会自动进入鱼缸":
-          L"拖入两个槽位自动繁殖   ·   轻点槽位移除   ·   上下滑动浏览");
+          L"长按后拖入槽位    ·    轻点槽位移除    ·    上下滑动浏览");
     int state=SaveDC(screen);
     IntersectClipRect(screen,0,LIST_TOP,960,LIST_END);
     for (int i=0;i<g.tank.count;i++) {
@@ -164,44 +188,52 @@ static void draw_pairing(void) {
         rect(932,LIST_TOP,6,h,navy,6);
         rect(932,LIST_TOP+pairing.scroll*(h-thumb)/limit,6,thumb,mint,6);
     }
-    if (pairing.drag>=0 && dragged && pairing.y<LIST_TOP)
+    if (pairing.drag>=0)
         portrait(g.pet[pairing.drag].species,pairing.x-36,pairing.y-36);
 }
 
 static void pair_press(int x,int y) {
-    int slot=slot_at(x,y);
-    if (!g.hatch && slot>=0) {
-        pairing.slot[slot]=-1;
-        until=0;
-        return;
-    }
-    if (y<LIST_TOP || y>=LIST_END) return;
     down=1;
     dragged=false;
-    pairing.drag=g.hatch?-1:card_at(x,y);
+    pairing.drag=-1;
+    pairing.candidate=g.hatch?-1:card_at(x,y);
     pairing.start_scroll=pairing.scroll;
     pairing.start_y=pairing.y=y;
-    pairing.x=x;
+    pairing.start_x=pairing.x=x;
+    pairing.pressed=GetTickCount64();
+}
+static void pair_hold(uint64_t tick) {
+    if (!dragged && !g.hatch && pairing.candidate>=0 && tick-pairing.pressed>=HOLD_MS)
+        pairing.drag=pairing.candidate;
 }
 static void pair_move(int x,int y) {
+    pair_hold(GetTickCount64());
     pairing.x=x;
     pairing.y=y;
     int delta=y-pairing.start_y;
-    if (abs(delta)>=6) dragged=true;
-    // A gesture entering the parent panel is a drop, not a list scroll.
-    scroll_cards(pairing.start_scroll-((pairing.drag>=0 && y<LIST_TOP)?0:delta));
+    if (abs(delta)>=8 || abs(x-pairing.start_x)>=8) dragged=true;
+    // The gesture is owned by its starting region for its entire lifetime.
+    if (dragged && pairing.start_y>=LIST_TOP && pairing.drag<0)
+        scroll_cards(pairing.start_scroll-delta);
 }
+static void action(int id);
 static void pair_release(int x,int y) {
     pair_move(x,y);
     int k=slot_at(x,y), i=pairing.drag;
     pairing.drag=-1;
     down=0;
-    if (g.hatch || i<0 || k<0) return;
-    until=0;
-    pairing.slot[k]=i;
-    if (pairing.slot[1-k]<0) return;
-    if (!breed(&g,pairing.slot[0],pairing.slot[1])) {
-        pairing.slot[0]=pairing.slot[1]=-1;
-        save();
+    if (pairing.start_y<LIST_TOP) {
+        int dy=y-pairing.start_y;
+        if (dy>=64 && dy>abs(x-pairing.start_x)) action(1);
+        else if (!dragged && !g.hatch) {
+            if (pressed_button==24) action(24);
+            else if (k>=0 && k==slot_at(pairing.start_x,pairing.start_y)) {
+                pairing.slot[k]=-1;
+                until=0;
+            }
+        }
+    } else if (!g.hatch && i>=0 && k>=0) {
+        until=0;
+        pairing.slot[k]=i;
     }
 }

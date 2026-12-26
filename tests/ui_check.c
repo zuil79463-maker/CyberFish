@@ -12,6 +12,17 @@ static void drag_card(HWND w,int x,int y,int end_x,int end_y) {
     SendMessageW(w,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(end_x,end_y));
     SendMessageW(w,WM_LBUTTONUP,0,MAKELPARAM(end_x,end_y));
 }
+static void hold_card(HWND w,int x,int y,int end_x,int end_y) {
+    SendMessageW(w,WM_LBUTTONDOWN,0,MAKELPARAM(x,y));
+    pairing.pressed-=HOLD_MS;
+    SendMessageW(w,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(end_x,end_y));
+    SendMessageW(w,WM_LBUTTONUP,0,MAKELPARAM(end_x,end_y));
+}
+static void tap_button(int x,int y) {
+    int id=button_at(x,y);
+    assert(id);
+    action(id);
+}
 static void check_sliding(HWND w,void *pixels) {
     for (int i=0;i<3;i++) {
         show(((int[]){GALLERY,SHOP,BAIT})[i]);
@@ -50,17 +61,22 @@ static void check_pairing(HWND w,void *pixels) {
     SendMessageW(w,WM_MOUSEWHEEL,MAKEWPARAM(0,-120),0);
     assert(pairing.scroll==ROW_H);
     drag_card(w,180,440,180,560);
-    assert(!pairing.scroll && pairing.slot[0]<0);
+    assert(!pairing.scroll && pairing.slot[0]<0 && page==PAIR);
     drag_card(w,180,440,210,175);
+    assert(pairing.slot[0]<0 && pairing.scroll>0);
+    drag_card(w,180,440,180,610);
+    assert(page==PAIR);
+    scroll_cards(0);
+    hold_card(w,180,440,210,175);
     assert(pairing.slot[0]==0);
-    drag_card(w,180,440,210,285);
+    hold_card(w,180,440,210,285);
     assert(pairing.slot[1]==0 && pairing.slot[0]==0 && !g.hatch && !until);
-    drag_card(w,450,440,210,285);
+    hold_card(w,450,440,210,285);
     assert(pairing.slot[1]==1 && pairing.slot[0]==0 && !g.hatch && !until);
-    click(210,175);
+    drag_card(w,210,175,210,175);
     assert(pairing.slot[0]<0);
-    drag_card(w,180,560,210,285);
-    drag_card(w,180,440,210,175);
+    hold_card(w,180,560,210,285);
+    hold_card(w,180,440,210,175);
     assert(!g.hatch && pairing.slot[0]==0 && pairing.slot[1]==3 && g.coins==300);
     assert(!g.pet[0].cooldown && !g.pet[3].cooldown && breeding_error(&g,0,3));
     draw();
@@ -70,13 +86,17 @@ static void check_pairing(HWND w,void *pixels) {
     g.pet[0].full=g.pet[3].full=0;
     draw();
     assert(!breeding_error(&g,0,3) && !g.hatch && g.coins==300);
-    drag_card(w,180,440,210,175);
-    assert(g.hatch && g.coins==250 && g.parents[0]==g.pet[0].uid && g.parents[1]==g.pet[3].uid);
+    hold_card(w,180,440,210,175);
+    assert(!g.hatch && g.coins==300);
+    draw();
+    capture("build-host/pair-ready.bgra",pixels);
+    drag_card(w,782,253,782,253);
+    assert(g.hatch-g.stamp==6*3600 && g.coins==250 && g.parents[0]==g.pet[0].uid && g.parents[1]==g.pet[3].uid);
     draw();
     capture("build-host/pair-active.bgra",pixels);
     action(1);
     show(PAIR);
-    drag_card(w,180,440,210,175);
+    hold_card(w,180,440,210,175);
     assert(g.coins==250 && pairing.slot[0]<0);
     assert(advance(&g,g.hatch) && !g.hatch && g.tank.count==11);
     draw();
@@ -85,6 +105,186 @@ static void check_pairing(HWND w,void *pixels) {
     save();
     show(TANK);
     puts("PASS: breeding cards, wheel and drag scrolling, rejection, fee, hatch and return");
+}
+static void check_upgrades(HWND w,void *pixels) {
+    Game original=g;
+    show(TANK);
+    menu=false;
+    g.tank.camera=(Camera){.x=90*UNIT,.y=85*UNIT};
+    g.pet[0].xp=FIRST_XP-5;
+    food.batch[0].active=true;
+    for(int i=0;i<2;i++)
+        food.batch[0].grain[i]=(Grain){.live=true,.eater=g.pet[i].uid,.bite_ms=BITE_MS};
+    frame(w);
+    assert(upgrades[0].uid==g.pet[0].uid && upgrades[0].level==2);
+    assert(!upgrades[1].uid && !food.leveled[1] && effects_active());
+    assert(g.coins==original.coins+LEVEL_REWARD+2);
+    now+=510;
+    draw();
+    capture("build-host/upgrade.bgra",pixels);
+    now+=UPGRADE_MS;
+    assert(!effects_active());
+    assert(!swim(&g,&food,16,(MotionInput){0}) && !food.leveled[0]);
+    g.pet[1].xp=g.pet[2].xp=FIRST_XP-5;
+    food.batch[0].active=true;
+    for (int i=1;i<=2;i++) {
+        g.tank.fish[i].x=(260+70*i)*UNIT;
+        g.tank.fish[i].y=235*UNIT;
+        food.batch[0].grain[i]=(Grain){.live=true,.eater=g.pet[i].uid,.bite_ms=BITE_MS};
+    }
+    memset(upgrades,0,sizeof upgrades);
+    frame(w);
+    assert(upgrades[0].uid==g.pet[1].uid && upgrades[1].uid==g.pet[2].uid);
+    now+=500;
+    draw();
+    capture("build-host/upgrade-pair.bgra",pixels);
+    memset(upgrades,0,sizeof upgrades);
+    food=(Food){0};
+    g=original;
+    show(TANK);
+    puts("PASS: real swallow triggers level effect only at the XP threshold");
+}
+static void check_panels(void) {
+    HDC old=CreateCompatibleDC(screen), live=CreateCompatibleDC(screen);
+    HBITMAP a=CreateCompatibleBitmap(screen,960,640), b=CreateCompatibleBitmap(screen,960,640);
+    HGDIOBJ oa=SelectObject(old,a), ob=SelectObject(live,b);
+    PatBlt(old,0,0,960,640,WHITENESS);
+    PatBlt(live,0,0,960,640,BLACKNESS);
+    int previous=641;
+    for (int ms=0;ms<=PANEL_MS;ms+=20) {
+        panel.entering=true;
+        panel_frame(screen,live,old,ms);
+        int seam=0;
+        while (seam<640 && GetPixel(screen,480,seam)!=RGB(0,0,0)) seam++;
+        assert(seam<=previous && (ms || seam==640));
+        previous=seam;
+        panel.entering=false;
+        panel_frame(screen,old,live,PANEL_MS-ms);
+        if (seam>1) assert(GetPixel(screen,480,seam-2)!=RGB(0,0,0));
+        if (seam<639) assert(GetPixel(screen,480,seam+1)==RGB(0,0,0));
+    }
+    assert(!previous);
+    SelectObject(old,oa); SelectObject(live,ob);
+    DeleteObject(a); DeleteObject(b); DeleteDC(old); DeleteDC(live);
+    puts("PASS: reversible menu motion, full endpoints and monotonic travel");
+}
+static void check_care(HWND w,void *pixels) {
+    Game original=g;
+    show(TANK);
+    selected=0;
+    until=0;
+    draw();
+    g.stock[0]=1;
+    int x=2*(g.tank.fish[0].x-g.tank.camera.x)/UNIT;
+    int y=2*(g.tank.fish[0].y-g.tank.camera.y)/UNIT;
+    drag_card(w,x,y,x+130,y);
+    assert(!tap.pending && page==TANK);
+    drag_card(w,x,y,x,y);
+    assert(tap.pending==g.pet[0].uid && page==TANK);
+    SendMessageW(w,WM_LBUTTONDBLCLK,0,MAKELPARAM(x,y));
+    SendMessageW(w,WM_LBUTTONUP,0,MAKELPARAM(x,y));
+    assert(!tap.pending && page==TANK && !g.stock[0] && food.cooldown);
+    food=(Food){0};
+    for (int i=0;i<3;i++) {
+        show(((int[]){SHOP,BAIT,PAIR})[i]);
+        draw();
+        for (int j=0;j<count;j++) assert(buttons[j].id!=1);
+        drag_card(w,740,i==2?140:510,740,i==2?390:620);
+        assert(page==GALLERY && g.coins==original.coins);
+    }
+    testing=true;
+    show(TANK);
+    draw();
+    assert(button_at(242,30)==50 && button_at(473,30)==50);
+    assert(button_at(486,30)==30 && button_at(717,30)==30 && !button_at(480,30));
+    capture("build-host/test-controls.bgra",pixels);
+    drag_card(w,670,30,670,30);
+    show(PROFILE);
+    draw();
+    capture("build-host/profile-test.bgra",pixels);
+    assert(button_at(802,535)==25);
+    assert(g.coins==original.coins+TEST_GOLD);
+    draw();
+    drag_card(w,800,535,800,535);
+    assert(upgrade_open);
+    draw();
+    capture("build-host/pay.bgra",pixels);
+    SendMessageW(w,WM_KEYDOWN,VK_ESCAPE,0);
+    assert(!upgrade_open && !g.pet[0].xp);
+    draw();
+    drag_card(w,800,535,800,535);
+    draw();
+    drag_card(w,530,448,530,448);
+    assert(!upgrade_open && level(g.pet)==2 && g.coins==original.coins+TEST_GOLD-1);
+    memset(upgrades,0,sizeof upgrades);
+    testing=false;
+    show(TANK);
+    g.tank.fish[0].yaw=180000;
+    g.pet[0].health=1;
+    g.pet[0].full=0;
+    refresh_pet(&g,0);
+    focus_pet();
+    frame(w);
+    draw();
+    capture("build-host/sleep.bgra",pixels);
+    g.tank.fish[0].yaw=0;
+    frame(w);
+    draw();
+    capture("build-host/sleep-left.bgra",pixels);
+    Camera camera=g.tank.camera;
+    g.tank.camera=(Camera){0};
+    FishInstance *rest=&g.tank.fish[0];
+    int old_y=rest->y;
+    rest->y=614*UNIT;
+    g.drop[0]=(Drop){.x=rest->x/UNIT,.y=614};
+    g.drops=1;
+    draw();
+    POINT target=drop_point(0), blue=arrow_point(target,true), orange=arrow_point(target,false);
+    assert(GetPixel(screen,blue.x,blue.y)==RGB(82,178,255));
+    assert(GetPixel(screen,orange.x,orange.y)==RGB(255,157,109));
+    capture("build-host/sleep-arrow.bgra",pixels);
+    g.drops=0;
+    rest->y=old_y;
+    g.tank.camera=camera;
+    draw();
+    assert(GetPixel(screen,blue.x,blue.y)!=RGB(82,178,255));
+    x=2*(g.tank.fish[0].x-g.tank.camera.x)/UNIT;
+    y=2*(g.tank.fish[0].y-g.tank.camera.y)/UNIT;
+    g.stock[2]=1;
+    drag_card(w,x,y,x,y);
+    SendMessageW(w,WM_LBUTTONDBLCLK,0,MAKELPARAM(x,y));
+    assert(!g.stock[2] && g.pet[0].health==16 && !tap.pending);
+    show(PROFILE);
+    advance_world(g.stamp+20*DAY);
+    assert(!g.tank.count && g.drops==3 && page==TANK);
+    until=0;
+    g.tank.camera=(Camera){0};
+    frame(w);
+    draw();
+    assert(!button_at(480,512));
+    capture("build-host/arrows.bgra",pixels);
+    g.tank.camera.x=max(0,min(TANK_W-WIDTH,g.drop[0].x-WIDTH/2))*UNIT;
+    g.tank.camera.y=(TANK_H-HEIGHT)*UNIT;
+    frame(w);
+    draw();
+    capture("build-host/drops.bgra",pixels);
+    POINT pt=drop_point(0);
+    drag_card(w,pt.x,pt.y,pt.x,pt.y);
+    assert(memory_index>=0 && g.drops==3 && !g.stock[2]);
+    draw();
+    capture("build-host/memory.bgra",pixels);
+    now+=60000;
+    care_tick();
+    assert(memory_index>=0 && g.drops==3 && !g.stock[2]);
+    drag_card(w,480,300,480,300);
+    care_tick();
+    assert(memory_index<0 && g.drops==2 && g.stock[2]==1);
+    g=original;
+    selected=0;
+    until=0;
+    show(TANK);
+    save();
+    puts("PASS: drag rejection, fish double tap, pull-down, gold, sleep, memory and conversion");
 }
 int main(void) {
     assert(paths(L"build-host"));
@@ -114,6 +314,11 @@ int main(void) {
     g.tank.fish[2].z = 64000;
     COLORREF tank_color = GetPixel(screen,5,315);
     click(240,400);
+    assert(page==TANK && down);
+    tank_release(240,400);
+    assert(tap.pending && page==TANK);
+    now=tap.deadline;
+    care_tick();
     assert(page == GALLERY && selected == 2 && preview.active);
     update_preview(0);
     int initial_scale = preview.scale;
@@ -173,7 +378,7 @@ int main(void) {
     for (int i=0; i<2; ++i) {
         draw();
         assert(count==3 && buttons[i].id==4+i);
-        click(875,50+70*i);
+        tap_button(875,50+70*i);
         assert(page==(i ? PAIR : SHOP));
         action(1);
         assert(page==GALLERY && selected==2);
@@ -203,7 +408,7 @@ int main(void) {
     capture("build-host/profile-mid.bgra", pixels);
     update_sheet(SHEET_MS);
     draw();
-    assert(count == 2 && buttons[0].id == 9 && buttons[1].id == 10);
+    assert(count == 3 && buttons[0].id == 9 && buttons[1].id == 10);
     capture("build-host/profile.bgra", pixels);
     g.pet[0].xp = 0;
     action(1);
@@ -211,7 +416,7 @@ int main(void) {
     assert(page==GALLERY);
     update_sheet(SHEET_MS);
     draw();
-    click(875, 50);
+    tap_button(875, 50);
     assert(page == SHOP && product == 0);
     for (int i = 0; i < SPECIES; i++)
         assert(species_unlocked(&g, i) == (i < STARTERS));
@@ -219,25 +424,40 @@ int main(void) {
     draw();
     assert(GetPixel(screen,480,210)!=RGB(2,6,16));
     capture("build-host/store.bgra", pixels);
-    product = 4;
+    assert(count==3);
+    for (int i=1;i<=SPECIES;i++) {
+        tap_button(890,215);
+        advance_slide(400);
+        assert(product==i%SPECIES && page==SHOP && g.coins==100 && g.tank.count==3);
+    }
+    product=4;
     render_fish(stage_species(), 0, 500, 256, gallery_band);
     draw();
     capture("build-host/store-shadow.bgra", pixels);
     assert(GetPixel(screen,480,210)==RGB(2,6,16));
-    assert(count==4);
-    click(760, 500);
+    assert(count==3);
+    tap_button(760, 515);
     assert(g.coins == 0 && g.tank.count == 4 && species_unlocked(&g,4));
+    assert(purchase_visible() && receipt.unlock && receipt.quantity==1);
+    now+=280;
+    draw();
+    capture("build-host/unlock.bgra",pixels);
+    now+=390;
+    draw();
+    capture("build-host/bought.bgra",pixels);
+    now+=PURCHASE_MS;
+    assert(!purchase_visible());
     until=0;
     draw();
     assert(GetPixel(screen,480,210)!=RGB(2,6,16));
     capture("build-host/store-color.bgra", pixels);
     flip(1);
     action(16);
-    assert(!species_unlocked(&g,5) && g.tank.count==4);
+    assert(!species_unlocked(&g,5) && g.tank.count==4 && !purchase_visible());
     product=0;
     action(1);
     draw();
-    click(875, 120);
+    tap_button(875, 120);
     assert(page == PAIR);
     draw();
     Game saved;
@@ -250,10 +470,10 @@ int main(void) {
     puts("PASS: shop starter colors, silhouette, purchase, insufficient funds, storage, offspring and reload");
     action(1);
     draw();
-    click(875,190);
+    tap_button(875,190);
     assert(page==BAIT);
     draw();
-    click(750,480);
+    tap_button(750,480);
     assert(!g.stock[0] && !g.coins);
     g.coins=100;
     until=0;
@@ -263,20 +483,34 @@ int main(void) {
         gallery_time=600;
         draw();
         capture((const char*[]){"build-host/blue.bgra","build-host/purple.bgra","build-host/red.bgra"}[k],pixels);
-        click(750,480);
-        assert(meal==k && g.stock[k]==10);
+        tap_button(750,480);
+        assert(g.meal==k && g.stock[k]==10 && read_save(primary,&saved) && saved.meal==k);
         draw();
-        click(890,215);
+        tap_button(890,215);
     }
     assert(g.coins==69 && bait==0);
     draw();
-    click(300,570);
-    assert(!meal && g.coins==69);
-    click(750,570);
+    tap_button(300,570);
+    assert(read_save(primary,&saved) && !saved.meal);
+    bait=1;
+    action(23);
+    assert(read_save(primary,&saved) && saved.meal==1 && saved.stock[0]);
+    bait=0;
+    action(23);
+    assert(!g.meal && g.coins==69 && !purchase_visible());
+    tap_button(750,570);
     assert(g.coins==59 && g.stock[0]==110);
+    assert(receipt.waiting && !purchase_visible());
+    advance_slide(400);
+    assert(purchase_visible() && receipt.quantity==100 && !receipt.unlock);
+    now+=440;
+    draw();
+    capture("build-host/bait-bought.bgra",pixels);
     assert(read_save(primary,&saved) && saved.stock[0]==110 && saved.stock[1]==10 && saved.stock[2]==10);
-    click(850,50);
-    assert(page==GALLERY && selected==0);
+    tap_button(750,480);
+    assert(receipt.quantity==110 && g.stock[0]==120 && g.coins==58);
+    action(1);
+    assert(page==GALLERY && selected==0 && !purchase_visible());
     Food portions={0};
     assert(feed(&saved,&portions,480,260,1) && saved.stock[1]==9);
     assert(!feed(&saved,&portions,480,260,1) && saved.stock[1]==9);
@@ -292,6 +526,9 @@ int main(void) {
     HWND w = CreateWindowW(wc.lpszClassName, L"F8 check", WS_POPUP, 0, 0, 960, 640,
                            NULL, NULL, wc.hInstance, NULL);
     assert(w);
+    check_panels();
+    check_care(w,pixels);
+    check_upgrades(w,pixels);
     check_sliding(w,pixels);
     check_pairing(w,pixels);
     g.stock[0]=1;
@@ -322,6 +559,9 @@ int main(void) {
     draw();
     SendMessageW(w, WM_LBUTTONDOWN, 0, MAKELPARAM(140,165));
     SendMessageW(w, WM_LBUTTONUP, 0, MAKELPARAM(140,165));
+    assert(page == GALLERY && selected==0);
+    SendMessageW(w,WM_LBUTTONDBLCLK,0,MAKELPARAM(140,165));
+    SendMessageW(w,WM_LBUTTONUP,0,MAKELPARAM(140,165));
     assert(page == MODEL && selected == 0);
     draw();
     assert(count == 0);
@@ -362,7 +602,8 @@ int main(void) {
     draw();
     assert(GetPixel(screen,480,570)!=RGB(0,0,0));
     int old_species = g.pet[selected].species;
-    for (int k=0; k<SPECIES; ++k) {
+    for (int run=0; run<2*SPECIES; ++run) {
+        int k=run%SPECIES;
         g.pet[selected].species = k;
         angle = 143000;
         show(MODEL);
@@ -379,6 +620,7 @@ int main(void) {
             if (j==0 && k>0 && k<12)
                 SendMessageW(w, WM_LBUTTONUP, 0, MAKELPARAM(405,275));
             assert(demo.active && demo.elapsed==(j+1)*100);
+            if (demo.elapsed>=FADE_MS) assert(fabsf(demo.zoom-.48f)<.0001f);
             if (j<5 || j%3) continue;
             draw();
             GdiFlush();
@@ -407,7 +649,7 @@ int main(void) {
     }
     g.pet[selected].species = old_species;
     show(MODEL);
-    puts("PASS: 13 one-shot paths, early release, threshold release and no repeat on hold");
+    puts("PASS: 2 routes across 13 species, early release, threshold release and no repeat on hold");
     puts("PASS: hold, black fade, swimming, release and stage restore");
     int initial = angle;
     SendMessageW(w, WM_LBUTTONDOWN, 0, MAKELPARAM(360,260));
@@ -418,6 +660,9 @@ int main(void) {
     SendMessageW(w, WM_LBUTTONUP, 0, MAKELPARAM(600,260));
     assert(page == MODEL && angle != initial);
     SendMessageW(w, WM_LBUTTONDOWN, 0, MAKELPARAM(83,85));
+    SendMessageW(w, WM_LBUTTONUP, 0, MAKELPARAM(83,85));
+    assert(page==MODEL && !down && !transitioning);
+    SendMessageW(w, WM_LBUTTONDBLCLK, 0, MAKELPARAM(83,85));
     SendMessageW(w, WM_LBUTTONUP, 0, MAKELPARAM(83,85));
     assert(page == GALLERY && selected == 0 && transitioning);
     update_zoom(zoom_ms/2);
@@ -469,20 +714,20 @@ int main(void) {
     action(15);
     update_sheet(SHEET_MS);
     draw();
-    assert(count==3 && buttons[0].id==9 && buttons[1].id==12 && buttons[2].id==10);
-    for (int i=0; i<3; i++) {
+    assert(count==4 && buttons[0].id==9 && buttons[1].id==12 && buttons[2].id==10);
+    for (int i=0; i<4; i++) {
         RECT r=buttons[i].r;
-        assert(r.top==515 && r.right-r.left==268);
-        if (i) assert(r.left-buttons[i-1].r.right==16);
+        assert(r.top==515 && r.right-r.left==202);
+        if (i) assert(r.left-buttons[i-1].r.right==14);
     }
     capture("build-host/profile-stored.bgra", pixels);
-    SendMessageW(w, WM_LBUTTONDOWN, 0, MAKELPARAM(720,535));
-    SendMessageW(w, WM_LBUTTONUP, 0, MAKELPARAM(720,535));
+    SendMessageW(w, WM_LBUTTONDOWN, 0, MAKELPARAM(570,535));
+    SendMessageW(w, WM_LBUTTONUP, 0, MAKELPARAM(570,535));
     assert(page==RENAME);
     action(1);
     draw();
-    SendMessageW(w, WM_LBUTTONDOWN, 0, MAKELPARAM(460,535));
-    SendMessageW(w, WM_LBUTTONUP, 0, MAKELPARAM(460,535));
+    SendMessageW(w, WM_LBUTTONDOWN, 0, MAKELPARAM(355,535));
+    SendMessageW(w, WM_LBUTTONUP, 0, MAKELPARAM(355,535));
     assert(page==BOXPAGE && swapping);
     draw();
     click(825,110);
