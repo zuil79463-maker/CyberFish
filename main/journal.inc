@@ -21,7 +21,7 @@ void record_pet(Game *g,const Pet *p,int64_t when) {
     int kinds=0;
     for (int i=0;i<SPECIES;i++) kinds+=!!g->journal.book[i].colors;
     g->journal.awards|=(kinds>=5) | ((kinds==SPECIES)<<1) | ((lv>=15)<<2) |
-        ((lv==MAX_LEVEL)<<3) | ((p->bond>=100)<<4) | ((p->parents[0]!=0)<<5) |
+        ((lv==MAX_LEVEL)<<3) | ((p->bond>=100)<<4) |
         ((p->genes!=0)<<6) | ((p->age>=30*DAY)<<7);
 }
 void remember(Game *g,const Pet *p) {
@@ -91,6 +91,16 @@ static void earn(Game *g,const Pet *p,int64_t seconds) {
     g->journal.bank+=income(p)*seconds;
     if (g->journal.bank>(int64_t)BANK_LIMIT*BANK_UNIT)
         g->journal.bank=(int64_t)BANK_LIMIT*BANK_UNIT;
+}
+// In the same order as the unlock bits in record_pet and the hatch event.
+const int medal_gold[MEDAL_COUNT]={50,250,100,500,50,150,100,200};
+int claim_medal(Game *g,int index) {
+    if ((unsigned)index>=MEDAL_COUNT || !(pending_medals(&g->journal)&(1u<<index))) return 0;
+    int gold=medal_gold[index];
+    if (g->coins>INT_MAX-gold) return 0;
+    g->journal.awards|=1u<<(MEDAL_COUNT+index);
+    g->coins+=gold;
+    return gold;
 }
 int claim(Game *g) {
     int amount=(int)(g->journal.bank/BANK_UNIT);

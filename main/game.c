@@ -78,6 +78,10 @@ void game_new(Game *g, int64_t now) {
 }
 bool game_valid(const Game *g) {
     int n = g->tank.count;
+    const Pet *prize=&g->box_prize;
+    if (prize->uid && (prize->uid>g->serial || (unsigned)prize->species>=SPECIES ||
+        (unsigned)prize->trait>=TRAITS || !prize->genes || (prize->genes & ~ACTIVE_GENES) ||
+        prize->health!=100 || prize->name[16] || n+!!g->hatch>=TANK_CAPACITY)) return false;
     const Journal *j=&g->journal;
     if ((unsigned)j->memories>HISTORY || (unsigned)j->events>EVENTS ||
         j->bank<0 || j->bank>(int64_t)BANK_LIMIT*BANK_UNIT) return false;
@@ -154,6 +158,47 @@ const char *fuse_pets(Game *g,const int slots[3]) {
     g->coins-=FUSION_COST;
     log_event(g,g->stamp,ARRIVAL,baby.uid,baby.species);
     add(g,baby);
+    return NULL;
+}
+static int random_below(int n) {
+    int value;
+    do { value=rand(); } while (value>=RAND_MAX-RAND_MAX%n);
+    return value%n;
+}
+const char *buy_blind_box(Game *g) {
+    if (g->box_prize.uid) return "请先处理已开出的鱼";
+    const char *error=arrival_error(g,BLIND_BOX_PRICE);
+    if (error) return error;
+    int species=random_below(SPECIES);
+    Pet p=born(g,species,random_below(TRAITS));
+    // Base odds only. Neither consume a pending egg nor mark colors as hatched.
+    int roll=random_below(10);
+    int count=roll<6?1:roll<9?2:3;
+    int loci[]={BODY,FIN,TAIL};
+    for (int i=0;i<count;i++) {
+        int j=i+random_below(3-i);
+        int locus=loci[j];
+        loci[j]=loci[i];
+        p.genes|=(1u+random_below(locus==TAIL?3:7))<<(3*locus);
+    }
+    g->coins-=BLIND_BOX_PRICE;
+    g->box_prize=p;
+    return NULL;
+}
+const char *resolve_box(Game *g,bool keep) {
+    Pet p=g->box_prize;
+    if (!p.uid) return "没有待处理的盲盒";
+    if (keep) {
+        const char *error=arrival_error(g,0);
+        if (error) return error;
+        log_event(g,g->stamp,ARRIVAL,p.uid,p.species);
+        add(g,p);
+    } else {
+        if (g->coins>INT_MAX-SALE_PRICE) return "金币已满";
+        record_pet(g,&p,g->stamp);
+        g->coins+=SALE_PRICE;
+    }
+    g->box_prize=(Pet){0};
     return NULL;
 }
 const char *buy(Game *g, int species) {
@@ -369,12 +414,13 @@ bool advance(Game *g, int64_t now) {
     changed |= age_pets(g, 0, now - g->stamp);
     if (g->hatch && g->hatch <= now) {
         Pet baby = born(g, g->embryo, g->trait);
-        memcpy(baby.parents, g->parents, sizeof baby.parents);
+        memset(g->parents, 0, sizeof g->parents);
         baby.genes=g->journal.egg;
         g->journal.egg=0;
         g->journal.newborn=baby.uid;
         g->journal.book[baby.species].born++;
         g->journal.total++;
+        g->journal.awards |= 1u << 5; // First hatch
         log_event(g,g->hatch,HATCHED,baby.uid,baby.species);
         record_hatch(g,&baby);
         record_pet(g,&baby,g->hatch);

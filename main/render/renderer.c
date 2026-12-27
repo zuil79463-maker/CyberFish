@@ -88,18 +88,65 @@ void mouth_position(const FishInstance *f, int jaw, int *x, int *y) {
     *x=(f->x+(px*f->scale*sine_mdeg(f->yaw+90000)/16384))/UNIT;
     *y=(f->y+py*f->scale)/UNIT;
 }
+// The second atlas strip runs from upper to lower tail rays (U) and
+// from the attached base to the free edge (V). Shape the free edge only.
+static inline void shape_tail(const Fish *fish,const Vertex *v,int style,int wave,
+                              int *x,int *y,int *z) {
+    int t=v->v-FIN_ROW; // 0..63
+    if (!t) return;
+    int ray=2*(v->u-64)-63;
+    int edge=ray*ray;
+    int span=*x-fish->tail_root;
+    bool fan=fish->motion==HALFMOON;
+    bool veil=fish->motion==VEIL;
+    // Round the rim continuously across the rays, retaining each species' outline.
+    switch (style) {
+    case 1:
+        *x+=span/5+(160-edge*244/3969-(fan?0:edge*edge/110000))*t/63;
+        *y+=*y*t*(fan?10:39)/6300;
+        break;
+    case 2:
+        *x-=span*(fan?26-edge*25/3969:23+edge*26/3969)/100;
+        *y-=*y*t*(fan?2:23)/6300;
+        break;
+    case 3: {
+        // A shallow, swept notch with a longer lower lobe.
+        int lobe=(16384-cs(ray*(fan?9:5)))/2;
+        int extra=(veil?9:fan?16:21)*lobe/1024+ray;
+        *x+=span*2/5+extra*t*t/3969;
+        *y+=*y*t*(fan?3:16)/6300;
+        break;
+    }
+    default: return;
+    }
+    // The wave travels outwards and across the fin. Keep the root and its
+    // tangent fixed. Halfmoon and veil already have a secondary flutter.
+    int lag=wave-(fish->tail_root+528)/12-t*(style==3?3:2)+ray;
+    int flex=t*t*(style==3?12:style==1?8:4)*16/3969;
+    if (fan || veil) flex/=2;
+    *z+=(flex*sn(lag))>>14;
+    *y+=(flex*cs(lag))>>16;
+    *x-=(flex*(16384-cs(2*lag)))>>17;
+}
 static void project(const Draw *draw) {
     const Fish *fish = draw->fish;
     int angle = draw->angle, brightness = draw->brightness;
     uint32_t ms = draw->time;
     int sy = sine_mdeg(angle), cy = sine_mdeg(angle + 90000);
-    int length_pct=(int[]){0,20,-20,40}[(draw->dna>>12)&3];
+    int style=(draw->dna>>12)&3;
+    int length_pct=(int[]){0,20,-20,40}[style];
     int wave = phase(ms, fish->tail_rate), flap = phase(ms, fish->fin_rate);
     uint32_t clock = draw->scale == UNIT ? ms : draw->clock;
     int breathe = sn(phase(clock, fish->breath_rate)), float_t = phase(clock, 210);
     int amplitude = draw->scale == UNIT ? 38 : min(46, draw->effort / 3 + 3);
     int pitch = sn(float_t + 200) * 572 >> 14, bob = sn(float_t) * 80 >> 14;
     int swim = sn(phase(ms, 135)) * 440 >> 14;
+    // Keep long streamers in the preview throughout the turn. Use a
+    // fixed local offset rather than fitting the bounding box every frame.
+    if (style==3 && fish->tail_root && draw->scale==UNIT) {
+        int shift=fish->motion==VEIL?44:24;
+        swim=swim/3+shift*16*cy/16384;
+    }
     pitch += draw->pitch;
     Joint spine[21];
     bool curved = (draw->swimming || draw->scale != UNIT) && fish->motion != JELLY && fish->motion != TURTLE &&
@@ -131,7 +178,7 @@ static void project(const Draw *draw) {
         // the spine. The root rings remain embedded at every tail length.
         if (length_pct && fish->tail_root && v->u>=64 && v->u<128 &&
             v->v>=FIN_ROW && v->v<EYE_ROW)
-            x+=(x-fish->tail_root)*length_pct/100;
+            shape_tail(fish,v,style,wave,&x,&y,&z);
         if (length_pct && fish->stretch) {
             const Stretch *s=fish->stretch+i;
             x+=s->x*16*length_pct/100;

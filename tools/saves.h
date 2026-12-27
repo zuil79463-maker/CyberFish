@@ -6,7 +6,7 @@
 _Static_assert(offsetof(Pet,genes)==36 && sizeof(Pet)==104 && offsetof(Pet,slept)==100,"v4 Windows pet layout");
 // v1-v12: 13 swimmer slots and 28 pet slots. The payload from stored
 // onward is byte-identical, but its offset changed with the larger arrays.
-enum { OLD_TANK=13, OLD_BOX=15, OLD_PETS=OLD_TANK+OLD_BOX, SAVE_VERSION=14 };
+enum { OLD_TANK=13, OLD_BOX=15, OLD_PETS=OLD_TANK+OLD_BOX, OLD_EVENTS=24, SAVE_VERSION=16 };
 // v13 already has 30 swimmers. Only the pet array grew in v14.
 #define BOX_DELTA ((BOX-OLD_BOX)*sizeof(Pet))
 #define V13_STORED (offsetof(Game,stored)-BOX_DELTA)
@@ -20,7 +20,11 @@ typedef struct {
 typedef struct { OldTank tank; Pet pet[OLD_PETS]; } OldSlots;
 #define SLOT_DELTA (offsetof(Game,stored)-sizeof(OldSlots))
 #define LEGACY_SIZE (offsetof(Game,incubation)-SLOT_DELTA)
-_Static_assert(sizeof(Game)-SLOT_DELTA==47976,"v12 Windows payload");
+// v15 expands the log directly before the hatch masks.
+#define LOG_DELTA ((EVENTS-OLD_EVENTS)*sizeof(Event))
+#define V15_SIZE offsetof(Game,box_prize)
+#define V14_SIZE (V15_SIZE-LOG_DELTA)
+_Static_assert(V14_SIZE-SLOT_DELTA==47976,"v12 Windows payload");
 static bool import_tank(Aquarium *dst,const OldTank *src,int stored) {
     if ((unsigned)src->count>OLD_TANK || (unsigned)stored>OLD_BOX) return false;
     dst->count=src->count;
@@ -93,7 +97,7 @@ static bool migrate_game(Game *g, const GameV1 *src) {
         g->pet[i] = (Pet){.uid = p->uid, .species = p->species, .trait = p->trait,
                           .xp = migrate_xp(p->xp, 1), .full = p->full, .health = p->health,
                           .mood = p->mood, .bond = p->bond, .age = p->age, .cooldown = p->cooldown};
-        memcpy(g->pet[i].parents, p->parents, sizeof p->parents);
+        g->pet[i].reserved[0]=p->parents[0];
         memcpy(g->pet[i].name, p->name, sizeof p->name);
     }
     return game_valid(g);
@@ -122,9 +126,10 @@ static bool read_save(const wchar_t *path, Game *g) {
     } else {
         size_t bytes=s.version<5 ? LEGACY_SIZE : s.version==5 ? offsetof(Game,meal)-SLOT_DELTA :
                      s.version==6 ? offsetof(Game,journal)-SLOT_DELTA :
-                     s.version==7 ? offsetof(Game,hatched)-SLOT_DELTA :
-                     s.version<=12 ? sizeof(Game)-SLOT_DELTA :
-                     s.version==13 ? sizeof(Game)-BOX_DELTA : sizeof(Game);
+                     s.version==7 ? offsetof(Game,hatched)-LOG_DELTA-SLOT_DELTA :
+                     s.version<=12 ? V14_SIZE-SLOT_DELTA :
+                     s.version==13 ? V14_SIZE-BOX_DELTA : s.version==14 ? V14_SIZE :
+                     s.version==15 ? V15_SIZE : sizeof(Game);
         ok=ok && s.version>=2 && s.version<=SAVE_VERSION && fread(&s.game,bytes,1,fp)==1 &&
            fgetc(fp)==EOF && s.crc==checksum(&s.game,bytes);
         if (ok && s.version<=12) {
@@ -140,6 +145,12 @@ static bool read_save(const wchar_t *path, Game *g) {
             memmove(raw+offsetof(Game,stored),raw+V13_STORED,bytes-V13_STORED);
             memset(raw+V13_STORED,0,BOX_DELTA);
             ok=(unsigned)s.game.stored<=OLD_BOX;
+        }
+        if (ok && s.version>=7 && s.version<=14) {
+            unsigned char *old_masks=(unsigned char *)&s.game+offsetof(Game,hatched)-LOG_DELTA;
+            if (s.version>=8) memmove(s.game.hatched,old_masks,sizeof s.game.hatched);
+            memset(old_masks,0,LOG_DELTA);
+            ok=(unsigned)s.game.journal.events<=OLD_EVENTS;
         }
         if (ok && s.version<5)
             for (int i=0;i<PETS;i++) s.game.pet[i].slept=0;
@@ -167,11 +178,11 @@ static bool read_save(const wchar_t *path, Game *g) {
             old->hatched[i][FIN]=d->fins&254;
         }
         for (int i=0;i<old->tank.count+old->stored;i++)
-            if (old->pet[i].parents[0]) record_hatch(old,old->pet+i);
+            if (old->pet[i].reserved[0]) record_hatch(old,old->pet+i);
         for (int i=0;i<old->journal.memories;i++)
-            if (old->journal.past[i].parents[0]) record_hatch(old,old->journal.past+i);
+            if (old->journal.past[i].reserved[0]) record_hatch(old,old->journal.past+i);
         for (int i=0;i<old->drops;i++)
-            if (old->drop[i].pet.parents[0]) record_hatch(old,&old->drop[i].pet);
+            if (old->drop[i].pet.reserved[0]) record_hatch(old,&old->drop[i].pet);
     }
     if (ok && s.version<5) {
         s.game.legacy_grace=1;
@@ -218,8 +229,20 @@ static bool read_save(const wchar_t *path, Game *g) {
     if (ok && s.version<6 && !s.game.stock[0])
         s.game.meal=s.game.stock[1]?1:s.game.stock[2]?2:0;
     fclose(fp);
-    if (ok)
-        *g = s.game;
+    if (ok) {
+        // Older saves used these bytes to identify hatchlings. Only the
+        // discovery masks and achievement survive migration.
+        Game *game=&s.game;
+        if (!game->hatch) memset(game->parents,0,sizeof game->parents);
+        if (game->journal.total) game->journal.awards|=1u<<5;
+        for (int i=0;i<PETS+HISTORY+MAX_DROPS;i++) {
+            Pet *p=i<PETS?game->pet+i:i<PETS+HISTORY?&game->journal.past[i-PETS]:
+                &game->drop[i-PETS-HISTORY].pet;
+            if (s.version<7 && p->reserved[0]) game->journal.awards|=1u<<5;
+            memset(p->reserved,0,sizeof p->reserved);
+        }
+        *g = *game;
+    }
     return ok;
 }
 static bool write_save(const Game *g) {

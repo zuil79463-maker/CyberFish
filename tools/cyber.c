@@ -8,6 +8,7 @@
 #include <math.h>
 #include "saves.h"
 #include "bait_model.h"
+#include "blind_box.h"
 #include "render/renderer.h"
 static Game g;
 static bool swapping, from_gallery;
@@ -85,12 +86,26 @@ static void save(void) {
     save_at = now + 300000;
 }
 static int product, bait;
+enum { BOX_SLOT=SPECIES, OPEN_BLIND_BOX=47, KEEP_PRIZE=48, SELL_PRIZE=49,
+       LID_RISE=480, PRIZE_SHOW=650, PRIZE_READY=880, LID_CLOSE=320 };
+static uint64_t box_started, box_closes;
+static int prize_press;
+static bool box_busy(void) { return g.box_prize.uid || (page==SHOP && product==BOX_SLOT && now<box_closes); }
+static float lid_height(void) {
+    float t=g.box_prize.uid ? min(1.f,(now-box_started)/(float)LID_RISE)
+                           : now<box_closes ? (box_closes-now)/(float)LID_CLOSE : 0.f;
+    return t*t*(3-2*t);
+}
+static uint32_t stage_genes(int index) {
+    return page==SHOP || page==BAIT ? 0 : g.pet[index].genes;
+}
+static bool box_slot(int index) { return page==SHOP && index==BOX_SLOT; }
 static bool stage_page(int p) { return p == GALLERY || p == SHOP || p == BAIT; }
 static int stage_species(void) { return page == SHOP ? product : g.pet[selected].species; }
 enum { PAGE_STEP = 600 };
 static int slide_start, slide_left, slide_duration, drag_origin;
 static int stage_count(void) {
-    return page==BAIT ? 3 : page==SHOP ? SPECIES : g.tank.count;
+    return page==BAIT ? 3 : page==SHOP ? SPECIES+1 : g.tank.count;
 }
 static int *stage_index(void) {
     return page==BAIT ? &bait : page==SHOP ? &product : &selected;
@@ -145,7 +160,7 @@ static void advance_slide(int ms) {
     }
 }
 static void flip(int direction) {
-    if (stage_count()<2) return;
+    if (stage_count()<2 || box_busy()) return;
     // Rebase both models without changing either screen position at release.
     receipt.view=0;
     *stage_index()=adjacent(direction);
@@ -268,7 +283,11 @@ static void model_frame(int ms) {
 }
 
 enum { PREVIEW_MS = 500 };
-static const int magnification[SPECIES] = {150,160,143,102,147,152,123,120,125,100,115,113,135};
+static int stage_size(int kind,uint32_t dna) {
+    static const int magnification[SPECIES] = {150,160,143,102,147,152,123,120,125,100,115,113,135};
+    if (models[kind].motion==HALFMOON && gene(dna,TAIL)==1) return 114;
+    return magnification[kind];
+}
 static struct {
     bool active, tank_menu;
     uint64_t start;
@@ -418,7 +437,7 @@ static void update_preview(int ms) {
     preview.stage = u;
     preview.x = (int)lroundf((1.f-u)*2*(f->x-g.tank.camera.x)/UNIT + u*480);
     preview.y = (int)lroundf((1.f-u)*2*(f->y-g.tank.camera.y)/UNIT + u*210);
-    preview.scale = (int)lroundf((1.f-u)*200*f->scale/UNIT + u*magnification[f->species]);
+    preview.scale = (int)lroundf((1.f-u)*200*f->scale/UNIT + u*stage_size(f->species,g.pet[selected].genes));
     gallery_time = (gallery_time+ms)%12000;
     int yaw = sine_mdeg(gallery_time*30)*22000/16384;
     preview.yaw += shortest_turn(f->yaw-preview.yaw);
@@ -505,12 +524,14 @@ static void frame(HWND w) {
                 memset(preview_mesh,0,sizeof preview_mesh);
                 reset_damage();
                 render_target=preview_mesh;
-                render_variant(kind,yaw,tick,256,page==SHOP?0:g.pet[other].genes,gallery_band);
+                if (!box_slot(other)) render_variant(kind,yaw,tick,256,page==SHOP?0:g.pet[other].genes,gallery_band);
                 render_target=image;
                 memset(image,0,sizeof image);
                 reset_damage();
             }
-            render_variant(stage_species(),yaw,tick,256,page==SHOP?0:g.pet[selected].genes,gallery_band);
+            if (g.box_prize.uid)
+                render_variant(g.box_prize.species,yaw,tick,256,g.box_prize.genes,gallery_band);
+            else if (!box_slot(product)) render_variant(stage_species(),yaw,tick,256,stage_genes(*stage_index()),gallery_band);
         }
     } else if (page == MODEL) {
         model_frame(ms);
@@ -540,13 +561,17 @@ static void stage_model(DWORD pixels[][960],DWORD backdrop[][960],int height,
     int cx=480+(int)lroundf(shift*(1.f-.42f*u));
     int extent=(int)lroundf(300.f-138.f*u);
     if (fade>=1.f) return;
-    if (page==BAIT) {
+    if (box_slot(index)) {
+        extent=126;
+        draw_blind_box(pixels,cx,gallery_time,1.f-.55f*fade,0);
+    } else if (page==BAIT) {
         extent=112;
         draw_bait_model(pixels,cx,index,gallery_time);
     }
     else {
         int kind=page==SHOP ? index : g.pet[index].species;
-        int size=(int)lroundf(magnification[kind]*(1.f-.55f*fade));
+        int base_size=stage_size(kind,stage_genes(index));
+        int size=(int)lroundf(base_size*(1.f-.55f*fade));
         paint_mesh(pixels,height,mesh,cx,142,size,extent,
                    page==SHOP && (!species_unlocked(&g,index) ||
                         (receipt.view==SHOP && receipt.waiting && receipt.unlock && receipt.item==index)));
@@ -611,7 +636,8 @@ static void pedestal(int shift) {
             }
     }
     // Fixed magnification per species keeps the body steady during tail strokes.
-    int scale = (int)(magnification[stage_species()] * zoom_factor);
+    uint32_t dna=stage_genes(*stage_index());
+    int scale = box_slot(product)?0:(int)(stage_size(stage_species(),dna) * zoom_factor);
     int center_y = 142 + (int)lroundf(129.f*z);
     if (fade > 0.f) {
         scale = (int)lroundf(scale * demo.zoom);
@@ -619,13 +645,15 @@ static void pedestal(int shift) {
         shift += (int)demo.x;
     }
     int extent = z > 0.f ? W/2 : 310;
-    bool shadow = page == SHOP && !species_unlocked(&g, product);
+    bool shadow = page == SHOP && !box_slot(product) && !species_unlocked(&g, product);
     if (stage_page(page) && shift && !preview.active && !transitioning) {
         int dir=shift<0 ? 1 : -1;
         stage_model(pixels,backdrop,H,*stage_index(),shift,image);
         if (stage_count()>1)
             stage_model(pixels,backdrop,H,adjacent(dir),shift+dir*PAGE_STEP,preview_mesh);
-    } else if (page == BAIT)
+    } else if (box_slot(product))
+        draw_blind_box(pixels,W/2+shift,gallery_time,1.f,lid_height());
+    else if (page == BAIT)
         draw_bait_model(pixels,W/2+shift,bait,gallery_time);
     else if (!preview.active)
         paint_mesh(pixels,H,image,W/2+shift,center_y,scale,extent,shadow);
@@ -640,7 +668,7 @@ static void shop(void) {
         owned[g.pet[i].species]++;
     for (int i=0;i<SPECIES;i++) unlocked+=species_unlocked(&g,i);
     int free_slots=TANK_CAPACITY-g.tank.count-!!g.hatch;
-    bool known=species_unlocked(&g,product);
+    bool known=!box_slot(product) && species_unlocked(&g,product);
     rect(0,0,960,640,RGB(7,16,27),0);
     pedestal(slide);
     label(40,16,260,52,title,white,false,L"水族商店");
@@ -651,13 +679,34 @@ static void shop(void) {
     button(860,191,58,14,L"〉",false);
 
     rect(42,442,876,146,RGB(14,31,46),22);
-    label(68,466,260,48,title,white,false,L"%ls",species[product]);
-    if (known)
-        label(68,518,420,38,small,muted,false,L"已拥有 %d 只    ·    鱼缸空位 %d",owned[product],free_slots);
-    else
-        label(68,518,420,38,small,muted,false,L"购买后解锁原色    ·    鱼缸空位 %d",free_slots);
     WCHAR text[60];
-    swprintf(text,60,known?L"再买一只   ·   %d 金币":L"购买幼体   ·   %d 金币",PRICE);
+    if (box_slot(product)) {
+        if (box_busy()) {
+            count=0;
+            float h=lid_height();
+            for (int i=0;i<18;i++) {
+                float a=i*2.4f+now*.001f;
+                float radius=(90+4*i)*h;
+                sparkle(480+(int)(radius*cosf(a)),169+(int)(radius*.64f*sinf(a)),
+                        1+(int)(h*(3+i%4)),i%2?mint:RGB(255,222,108));
+            }
+        }
+        label(68,462,480,48,title,RGB(255,213,108),false,L"神秘盲盒");
+        label(68,518,520,38,small,muted,false,L"%d 个品种随机抽取    ·    至少 1 项非标准特征",SPECIES);
+        if (box_busy()) {
+            label(606,488,286,54,normal,mint,true,g.box_prize.uid?L"正在开盒…":L"正在合盖…");
+            return;
+        }
+        swprintf(text,60,L"开盲盒   ·   %d 金币",BLIND_BOX_PRICE);
+        button(606,488,286,OPEN_BLIND_BOX,text,free_slots>0 && g.coins>=BLIND_BOX_PRICE);
+        return;
+    }
+    label(68,462,440,48,title,white,false,L"%ls",species[product]);
+    if (known)
+        label(68,518,485,38,small,muted,false,L"已拥有 %d 只    ·    鱼缸空位 %d",owned[product],free_slots);
+    else
+        label(68,518,485,38,small,muted,false,L"购买后解锁原色    ·    鱼缸空位 %d",free_slots);
+    swprintf(text,60,known?L"再买一只 · %d 金币":L"购买幼体 · %d 金币",PRICE);
     button(606,488,286,16,text,free_slots>0 && g.coins>=PRICE);
 }
 
@@ -700,7 +749,7 @@ static void gallery_info(void) {
     button(816, 212, 124, 17, L"鱼饵", false);
     button(816, 276, 124, 31, L"小游戏", false);
     button(816, 340, 124, 40, L"图鉴", false);
-    if (g.journal.bank>=BANK_UNIT) rect(922,346,10,10,RGB(255,205,104),10);
+    if (pending_medals(&g.journal)) rect(922,346,10,10,RGB(255,205,104),10);
     label(320,17,320,46,normal,mint,true,L"%02d   /   %02d", selected+1,g.tank.count);
     label(42,409,415,48,title,white,false,L"%ls",name(p));
     label(42,458,431,33,small,muted,false,L"#%04u  ·  %ls  ·  %ls  ·  %d天%d小时",
@@ -723,7 +772,7 @@ static void gallery_info(void) {
         if(val[j]) rect(x,y+42,val[j]*190/100,7,mint,7);
     }
     if (p->uid==g.journal.newborn && p->health>1)
-        label(36,573,888,40,small,mint,true,L"刚刚孵化    ·    亲代 #%04u / #%04u    ·    图鉴内查看族谱",p->parents[0],p->parents[1]);
+        label(36,573,888,40,small,mint,true,L"刚刚孵化    ·    上滑查看特征");
     else if (p->health==1)
         label(36,573,888,40,small,RGB(255,204,134),true,L"休眠中   ·   剩余 %d 小时 %d 分钟   ·   回鱼缸双击它，用 1 份健康鱼饵唤醒",
               (SLEEP_LIMIT-p->slept)/3600,(SLEEP_LIMIT-p->slept)/60%60);
@@ -834,9 +883,10 @@ static void draw_page(void) {
             if (testing) label(770,12,180,46,normal,mint,true,L"%d 金币",g.coins);
             else label(650, 17, 290, 44, normal, mint, true, L"%d / %d 只     %d 金币", g.tank.count, TANK_CAPACITY,
                   g.coins);
-            if (!g.drops) label(32, 561, 900, 36, small, muted, false, L"当前 %ls鱼饵    ·    普通 × %d    营养 × %d    健康 × %d",
+            if (!g.drops && g.journal.bank<BANK_UNIT) label(32, 561, 900, 36, small, muted, false, L"当前 %ls鱼饵    ·    普通 × %d    营养 × %d    健康 × %d",
                   diet[g.meal], g.stock[0], g.stock[1], g.stock[2]);
         }
+        draw_gold();
     } else {
         rect(0, 0, 960, 640, RGB(7, 16, 27), 0);
         const WCHAR *head[] = {L"",         L"我的宠物", L"水族商店", L"收纳箱",
@@ -876,7 +926,7 @@ static void draw_page(void) {
             }
             feature_row(p->genes,44,413,287);
             label(44, 462, 890, 40, small, muted, false,
-                  L"亲代编号   %u / %u      繁殖冷却   %d 分钟", p->parents[0], p->parents[1],
+                  L"繁殖冷却   %d 分钟",
                   (int)(max(0LL, p->cooldown - g.stamp) + 59) / 60);
             int actions=4+!!g.stored;
             int action_width=(850-(actions-1)*14)/actions;
@@ -975,6 +1025,38 @@ static void draw_preview(void) {
     page = target;
     count = 0;
 }
+static void prize_dialog(void) {
+    const Pet *p=&g.box_prize;
+    float t=min(1.f,(now-box_started-PRIZE_SHOW)/(float)(PRIZE_READY-PRIZE_SHOW));
+    float rise=(1-t)*(1-t);
+    int y=58+(int)(rise*70);
+    count=0;
+    dim_overlay((BYTE)(190*(1-rise)));
+    rect(150,y,660,524,RGB(81,155,167),34);
+    rect(152,y+2,656,520,RGB(12,29,46),32);
+    label(180,y+14,600,50,title,RGB(255,218,115),true,L"开出了 %ls",species[p->species]);
+    enum { H=242 };
+    static DWORD canvas[H][960];
+    for (int j=0;j<H;j++) for (int x=152;x<808;x++) {
+        float a=(x-480)/322.f,b=(j-H/2)/121.f;
+        int glow=(int)(max(0.f,1-a*a-b*b)*45);
+        canvas[j][x]=0x0c1d2e + glow*0x101;
+    }
+    int size=(int)(stage_size(p->species,p->genes)*(.92f-.5f*rise));
+    paint_mesh(canvas,H,image,480,H/2,size,310,false);
+    BITMAPINFO bi={.bmiHeader={.biSize=sizeof(BITMAPINFOHEADER),.biWidth=960,.biHeight=-H,
+        .biPlanes=1,.biBitCount=32,.biCompression=BI_RGB}};
+    SetDIBitsToDevice(screen,152,y+66,656,H,152,0,0,H,canvas,&bi,DIB_RGB_COLORS);
+    label(170,y+309,620,34,small,muted,true,L"Lv.1    ·    %ls    ·    鱼缸空位 %d",traits[p->trait],
+          TANK_CAPACITY-g.tank.count-!!g.hatch);
+    feature_row(p->genes,185,y+358,201);
+    if (t>=1) {
+        WCHAR sell[48];
+        swprintf(sell,48,L"卖掉   +%d 金币",SALE_PRICE);
+        button(186,y+436,284,SELL_PRIZE,sell,false);
+        button(490,y+436,284,KEEP_PRIZE,L"加入鱼缸",true);
+    }
+}
 static void draw(void) {
     if (preview.active) {
         draw_preview();
@@ -1003,6 +1085,7 @@ static void draw(void) {
     if (testing && page == TANK)
         test_controls();
     if (sale_uid || upgrade_open || memory_index>=0) { care_window(); return; }
+    if (g.box_prize.uid && now-box_started>=PRIZE_SHOW) prize_dialog();
     if (effects_active()) draw_effects();
     if (now < until && !box_drag.held) {
         int message_y=(page==BOXPAGE || page==PROFILE)?25:105;
@@ -1063,6 +1146,20 @@ static void offer_sale(uint32_t uid) {
     until=0;
 }
 static void action(int id) {
+    if (box_busy()) {
+        if (!g.box_prize.uid || now-box_started<PRIZE_READY ||
+            (id!=KEEP_PRIZE && id!=SELL_PRIZE)) return;
+        Game next=g;
+        const char *error=resolve_box(&next,id==KEEP_PRIZE);
+        if (error) { notice(error); return; }
+        if (!write_save(&next)) { notice("保存失败，请重新选择"); return; }
+        g=next;
+        count=prize_press=0;
+        box_closes=now+LID_CLOSE;
+        notice(id==KEEP_PRIZE?"已加入鱼缸":"已卖掉   +50 金币");
+        until=now+850;
+        return;
+    }
     if (sale_uid) {
         uint32_t uid=sale_uid;
         sale_uid=0;
@@ -1165,7 +1262,18 @@ static void action(int id) {
         flip(id == 13 ? -1 : 1);
         return;
     }
-    if (page == SHOP && id == 16) {
+    if (box_slot(product) && id==OPEN_BLIND_BOX) {
+        Game next=g;
+        err=buy_blind_box(&next);
+        if (err) { notice(err); return; }
+        if (!write_save(&next)) { notice("保存失败，未扣除金币"); return; }
+        g=next;
+        box_started=now;
+        box_closes=until=0;
+        slide=slide_left=count=prize_press=receipt.view=0;
+        return;
+    }
+    if (page == SHOP && id == 16 && !box_slot(product)) {
         bool unlock=!species_unlocked(&g,product);
         err = buy(&g, product);
         if (err) {
@@ -1318,6 +1426,7 @@ static void click(int x, int y) {
         pair_press(x,y);
         return;
     }
+    if (page==BOOK && section==LOGBOOK) log_origin=log_offset;
     if (stage_page(page) || page==PROFILE || page==ARCADE || page==BOOK) {
         down=1;
         drag_origin=slide;
@@ -1341,6 +1450,7 @@ static void click(int x, int y) {
         return;
     int i=fish_at(x,y);
     tap.pressed=i<0 ? 0 : g.pet[i].uid;
+    tap.coin=gold_at(x,y);
     tap.drop=drop_at(x,y);
     touch.start=touch.last_move=GetTickCount64();
     touch.held=false;
@@ -1379,7 +1489,12 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         title = font(33, 700);
         small = font(19, 400);
         last = GetTickCount64();
-        show(TANK);
+        box_closes=0;
+        if (g.box_prize.uid) {
+            product=BOX_SLOT;
+            box_started=last-PRIZE_READY;
+            show(SHOP);
+        } else show(TANK);
         frame(w);
         hide = now + 5000;
         SetTimer(w, 1, 16, NULL);
@@ -1387,7 +1502,7 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (page==TANK && !preview.active && IsIconic(w)) {
             if (GetTickCount64()-last>=80) frame(w);
-        } else if (page==TANK || panel.active || effects_active() || slide_left ||
+        } else if (box_busy() || page==TANK || panel.active || effects_active() || slide_left ||
                    (down && stage_page(page)) || preview.active || transitioning ||
                    sheet_visible() || demo.active || GetTickCount64()-last>=45)
             frame(w);
@@ -1403,6 +1518,11 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (panel.active || sheet_left || preview.active) return 0;
         if (x < 0 || x >= 960 || y < 0 || y >= 640)
             return 0;
+        if (box_busy()) {
+            prize_press=button_at(x,y);
+            if (prize_press==KEEP_PRIZE || prize_press==SELL_PRIZE) SetCapture(w);
+            return 0;
+        }
         if (memory_index>=0) {
             finish_memory();
             frame(w);
@@ -1420,7 +1540,10 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             bool second=tap.double_tap || (tap.pending && GetTickCount64()<=tap.deadline &&
                          abs(tap.x-x)<28 && abs(tap.y-y)<28);
             tap.pending=0;
-            if (second && !button_at(x,y)) tank_double(x,y);
+            if (gold_at(x,y)) click(x,y);
+            else if (second && gold_fx.amount && now-gold_fx.collected<=GetDoubleClickTime() &&
+                     abs(x-gold_fx.pickup.x)<=28 && abs(y-gold_fx.pickup.y)<=28) return 0;
+            else if (second && !button_at(x,y)) tank_double(x,y);
             else if (!second) click(x,y);
         } else click(x,y);
         if (down)
@@ -1430,6 +1553,11 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_MOUSEWHEEL:
         if (sale_uid) return 0;
+        if (page==BOOK && section==LOGBOOK && !down && !panel.active) {
+            scroll_log(log_offset-GET_WHEEL_DELTA_WPARAM(wp)*LOG_ROW*2/WHEEL_DELTA);
+            InvalidateRect(w,NULL,FALSE);
+            return 0;
+        }
         if (page==BOXPAGE && !down) {
             scroll_box(box_scroll-GET_WHEEL_DELTA_WPARAM(wp)*ROW_H/WHEEL_DELTA);
             InvalidateRect(w,NULL,FALSE);
@@ -1457,7 +1585,7 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        if (page==TANK && down && !tap.pressed && tap.drop<0) {
+        if (page==TANK && down && !tap.coin && !tap.pressed && tap.drop<0) {
             uint64_t tick=GetTickCount64();
             int delta=abs(x-touch.x)+abs(y-touch.y);
             if (delta>12 && (uint64_t)delta>(tick-touch.last_move+1)*2) touch.fright=tick+450;
@@ -1471,6 +1599,11 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (down && (abs(x-dx) >= 10 || abs(y-swipe_y) >= 10))
             dragged = true;
+        if (down && dragged && page==BOOK && section==LOGBOOK && swipe_y>=160) {
+            scroll_log(log_origin+swipe_y-y);
+            InvalidateRect(w,NULL,FALSE);
+            return 0;
+        }
         if (down && dragged && !transitioning && (page == PROFILE || page == GALLERY)) {
             int dy = abs(y-swipe_y) > abs(x-dx) ? y-swipe_y : 0;
             sheet_height = page == PROFILE ? SHEET_H-max(0,min(SHEET_H,dy)) : max(0,min(SHEET_H,-dy));
@@ -1483,6 +1616,14 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             angle = ((base + (x - dx) * 375) % 360000 + 360000) % 360000;
         return 0;
     case WM_LBUTTONUP:
+        if (box_busy()) {
+            int id=prize_press;
+            prize_press=0;
+            if (GetCapture()==w) ReleaseCapture();
+            if (id && id==button_at(x,y)) action(id);
+            frame(w);
+            return 0;
+        }
         if (page==BOXPAGE && down) {
             box_hold(GetTickCount64());
             bool held=box_drag.held;
@@ -1504,7 +1645,8 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             down=0;
             if (GetCapture()==w) ReleaseCapture();
             int sx=x-dx,sy=y-swipe_y;
-            if (sy>=64 && sy>abs(sx)) action(1);
+            if (section==LOGBOOK && swipe_y>=160) scroll_log(log_origin-sy);
+            else if (sy>=64 && sy>abs(sx)) action(1);
             else if (abs(sx)>=64 && abs(sx)>abs(sy)) turn_leaf(sx<0?1:-1);
             else if (!dragged && pressed_button && pressed_button==button_at(x,y)) book_action(pressed_button);
             frame(w);
@@ -1588,6 +1730,7 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_CAPTURECHANGED:
     case WM_CANCELMODE:
+        prize_press=0;
         box_drag.held=false;
         if (page==PAIR || page==FUSION) pairing.drag=-1;
         if (down && stage_page(page)) settle_slide();
@@ -1608,9 +1751,15 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_KEYDOWN:
+        if (box_busy()) return 0;
         if (panel.active || memory_index>=0) return 0;
         if (sale_uid || upgrade_open) {
             if (wp==VK_ESCAPE) { action(26); frame(w); }
+            return 0;
+        }
+        if (page==BOOK && section==LOGBOOK && !down && (wp==VK_UP || wp==VK_DOWN)) {
+            scroll_log(log_offset+(wp==VK_UP?-LOG_ROW:LOG_ROW));
+            frame(w);
             return 0;
         }
         if (page==BOOK && (wp==VK_LEFT || wp==VK_RIGHT) && !down) {

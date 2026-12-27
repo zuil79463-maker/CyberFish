@@ -2,7 +2,7 @@
 #include "aquarium.h"
 enum { STARTERS = 3, BOX = 30, PETS = TANK_CAPACITY + BOX, PRICE = 100, SALE_PRICE = 50, DAY = 86400, GRAINS = 5 };
 typedef struct {
-    uint32_t uid, parents[2];
+    uint32_t uid, reserved[2]; // Preserve the binary layout of existing pet records.
     int species, trait, full, health, mood, bond;
     uint32_t genes; // Reserved alignment space in Windows saves through v6.
     int64_t xp;
@@ -16,7 +16,7 @@ typedef struct {
     int x, y;
 } Drop;
 typedef struct { int fee, hours; } BreedRule;
-enum { TRAITS=8, HISTORY=128, EVENTS=24, BANK_UNIT=100*DAY, BANK_LIMIT=500 };
+enum { TRAITS=8, HISTORY=128, EVENTS=128, BANK_UNIT=100*DAY, BANK_LIMIT=500 };
 // Keep the existing three-bit slots in saved pets and embryos.
 enum { BODY=0, FIN=1, TAIL=4 };
 enum { COLOR_MASK=63, ACTIVE_GENES=COLOR_MASK|(3<<12) };
@@ -31,7 +31,7 @@ typedef struct { int64_t time; int kind, value, species; } Event;
 typedef struct {
     int64_t bank;
     Discovery book[SPECIES];
-    uint32_t egg, newborn, awards;
+    uint32_t egg, newborn, awards; // Bits 0..7 unlocked, 8..15 paid (previously zero).
     int memories, events, total, claimed;
     Pet past[HISTORY];
     Event log[EVENTS];
@@ -49,11 +49,18 @@ typedef struct {
     int meal; // Equipped bait, appended in v6.
     Journal journal;
     uint8_t hatched[SPECIES][8]; // Body and fin masks, six reserved bytes for v8 compatibility.
+    Pet box_prize; // v16: a paid draw awaiting the player decision, uid 0 when empty.
 } Game;
 void record_hatch(Game *g,const Pet *p);
 void record_pet(Game *g,const Pet *p,int64_t when);
 void remember(Game *g,const Pet *p);
 int claim(Game *g);
+enum { MEDAL_COUNT=8 };
+extern const int medal_gold[MEDAL_COUNT];
+static inline unsigned pending_medals(const Journal *j) {
+    return j->awards & ~(j->awards>>MEDAL_COUNT) & ((1u<<MEDAL_COUNT)-1);
+}
+int claim_medal(Game *g,int index);
 int income(const Pet *p);
 void log_event(Game *g,int64_t at,int kind,int value,int species);
 // The slowest 6 px/s pellet needs under 120 s including drag and floor time.
@@ -105,6 +112,9 @@ enum { FUSION_COST=100 };
 const char *fusion_error(const Game *g,const int slots[3]);
 uint32_t fusion_genes(const Game *g,const int slots[3]);
 const char *fuse_pets(Game *g,const int slots[3]);
+enum { BLIND_BOX_PRICE=50 };
+const char *buy_blind_box(Game *g);
+const char *resolve_box(Game *g,bool keep);
 const char *buy(Game *g, int species);
 const char *transfer(Game *g, int index);
 const char *breeding_error(const Game *g, int a, int b);

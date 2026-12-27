@@ -133,9 +133,22 @@ static void check_tails(void) {
         assert(models[k].tail_root==tank_models[k].tail_root);
         if (!models[k].tail_root) continue;
         int worst=0;
+        int standard=0;
+        int delta[]={0,0,0,0};
+        int max_x=0,max_y=0;
         for (int i=0;i<36;i++) for (int tail=0;tail<4;tail++) {
             uint32_t dna=2|(1<<3)|(tail<<12);
             render(k,i*10000,i*117,dna);
+            for (int y=0;y<HEIGHT;y++) for (int x=0;x<WIDTH;x++) {
+                if (i==0) {
+                    if (!tail) standard+=!!mesh[y][x];
+                    else delta[tail]+=!!mesh[y][x];
+                }
+                if (mesh[y][x]) {
+                    max_x=max(max_x,abs(x-WIDTH/2));
+                    max_y=max(max_y,abs(y-HEIGHT/2));
+                }
+            }
             worst=max(worst,widest_gap());
             FishInstance pose={.species=k,.yaw=i*10000,.animation=i*117,
                 .clock=i*117,.effort=140,.bend=(i%5-2)*32};
@@ -145,6 +158,10 @@ static void check_tails(void) {
             worst=max(worst,widest_gap());
         }
         printf("Species %d: widest gap %d px\n",k,worst);
+        for (int j=1;j<=3;j++) delta[j]=abs(delta[j]-standard);
+        printf("Silhouette changes %d %d %d, extents %d %d\n",delta[1],delta[2],delta[3],max_x,max_y);
+        assert(delta[1]>100 && delta[2]>100 && delta[3]>100);
+        assert(max_x<196 && max_y<130);
         if (worst) failures++;
         tested++;
     }

@@ -4,11 +4,19 @@ enum { TEST_GOLD=1000 };
 static bool upgrade_open;
 static int quoted_cost;
 static int memory_index=-1;
+// One persistent pile represents all whole coins in the bank. Its centre
+// falls between the meat columns at x=480 and 520, including in old saves.
+static struct {
+    uint64_t landed, collected;
+    int amount;
+    POINT pickup;
+} gold_fx;
+
 static struct {
     uint32_t pressed, pending;
     uint64_t deadline;
     int x,y,drop;
-    bool double_tap;
+    bool double_tap, coin;
 } tap;
 static int pet_by_id(uint32_t uid) {
     for (int i=0;i<g.tank.count;i++)
@@ -44,7 +52,7 @@ static void attract(int mode) {
     food.attention=mode<0?750:mode?220:500;
 }
 static bool interact(void) {
-    if (!down || page!=TANK || tap.drop>=0 || tap.pressed || preview.active) return false;
+    if (!down || page!=TANK || tap.coin || tap.drop>=0 || tap.pressed || preview.active) return false;
     if (now<touch.fright) { attract(-1); return false; }
     if (now-touch.start<420 && !dragged) return false;
     touch.held=true;
@@ -113,7 +121,9 @@ static bool advance_world(int64_t t) {
     if (t<=g.stamp) return false;
     int old=g.drops, before=g.tank.count;
     uint32_t uid=g.tank.count ? g.pet[selected].uid : 0;
+    bool was_empty=g.journal.bank<BANK_UNIT;
     bool changed=advance(&g,t);
+    if (was_empty && g.journal.bank>=BANK_UNIT) gold_fx.landed=now+740;
     // A hatch inserts a new active pet immediately before all stored donors.
     if (page==FUSION && old==g.drops && g.tank.count>before) {
         int added=g.tank.count-before;
@@ -162,14 +172,15 @@ static int drop_at(int x,int y) {
     return -1;
 }
 // Intersect a ray from the viewport centre with the inset screen edge.
-static POINT arrow_point(POINT target,bool sleeping) {
+enum Guide { MEAT_GUIDE, SLEEP_GUIDE, GOLD_GUIDE };
+static POINT arrow_point(POINT target,enum Guide guide) {
     float u=target.x-480, v=target.y-320;
-    // Separate lanes allow a sleeping pet and a drop in the same direction.
-    float inset=sleeping?62.f:26.f;
+    float inset=guide==GOLD_GUIDE?96.f:guide==SLEEP_GUIDE?62.f:26.f;
     float scale=1.f/max(fabsf(u)/(480.f-inset),fabsf(v)/(320.f-inset));
     return (POINT){480+lroundf(u*scale),320+lroundf(v*scale)};
 }
-static void edge_arrow(POINT at,POINT target,bool sleeping) {
+static void edge_arrow(POINT at,POINT target,enum Guide guide) {
+    bool sleeping=guide==SLEEP_GUIDE;
     float a=atan2f(target.y-320,target.x-480), c=cosf(a), s=sinf(a);
     POINT points[4];
     int shape[][2]={{15,0},{-11,-11},{-6,0},{-11,11}};
@@ -181,20 +192,83 @@ static void edge_arrow(POINT at,POINT target,bool sleeping) {
             int u=shape[i][0],v=shape[i][1];
             points[i]=(POINT){at.x+lroundf(scale*(u*c-v*s)),at.y+lroundf(scale*(u*s+v*c))};
         }
-        SetDCBrushColor(screen,sleeping ? (pass?RGB(82,178,255):RGB(15,54,108))
+        SetDCBrushColor(screen,guide==GOLD_GUIDE ? (pass?RGB(255,211,54):RGB(114,68,4)) : sleeping ? (pass?RGB(82,178,255):RGB(15,54,108))
                                        : (pass?RGB(255,157,109):RGB(88,41,41)));
         Polygon(screen,points,4);
     }
     SelectObject(screen,brush);
     SelectObject(screen,pen);
 }
-static void mark_direction(POINT target,bool sleeping,POINT *arrows,int *used) {
-    POINT at=arrow_point(target,sleeping);
-    int spacing=sleeping?27:36;
+static void mark_direction(POINT target,enum Guide guide,POINT *arrows,int *used) {
+    POINT at=arrow_point(target,guide);
+    int spacing=guide==SLEEP_GUIDE?27:36;
     for (int j=0;j<*used;j++)
         if (abs(at.x-arrows[j].x)<spacing && abs(at.y-arrows[j].y)<spacing) return;
     arrows[(*used)++]=at;
-    edge_arrow(at,target,sleeping);
+    edge_arrow(at,target,guide);
+}
+static POINT gold_point(void) {
+    return (POINT){2*(TANK_W/2+20-g.tank.camera.x/UNIT),2*(TANK_H-26-g.tank.camera.y/UNIT)};
+}
+static bool gold_visible(POINT p) {
+    return p.x>=16 && p.x<=944 && p.y>=16 && p.y<=624;
+}
+static bool gold_at(int x,int y) {
+    POINT p=gold_point();
+    return g.journal.bank>=BANK_UNIT && now>=gold_fx.landed && gold_visible(p)
+        && abs(x-p.x)<=24 && abs(y-p.y)<=26;
+}
+static void take_gold(void) {
+    // Commit the balance, remainder and log together before showing success.
+    Game next=g;
+    int amount=claim(&next);
+    if (!amount) { notice("金币已满"); return; }
+    if (!write_save(&next)) { notice("保存失败，金币仍在缸底"); return; }
+    g=next;
+    gold_fx.amount=amount;
+    gold_fx.collected=now;
+    gold_fx.pickup=gold_point();
+    gold_fx.landed=0;
+}
+static void draw_gold(void) {
+    const COLORREF gold=RGB(255,211,54);
+    if (gold_fx.amount && now-gold_fx.collected<1200) {
+        int x=gold_fx.pickup.x,y=gold_fx.pickup.y-(int)(now-gold_fx.collected)/15;
+        label(max(0,min(800,x-80)),y-42,160,36,normal,gold,true,L"+ %d 金币",gold_fx.amount);
+    }
+    int amount=(int)(g.journal.bank/BANK_UNIT);
+    if (!amount) return;
+    POINT pt=gold_point();
+    if (!gold_visible(pt)) {
+        POINT at=arrow_point(pt,MEAT_GUIDE);
+        for (int k=0;k<g.drops;k++) {
+            POINT meat=drop_point(k);
+            if (meat.x>=0 && meat.x<960 && meat.y>=0 && meat.y<640) continue;
+            POINT other=arrow_point(meat,MEAT_GUIDE);
+            if (abs(at.x-other.x)<36 && abs(at.y-other.y)<36) {
+                at=arrow_point(pt,GOLD_GUIDE);
+                break;
+            }
+        }
+        edge_arrow(at,pt,GOLD_GUIDE);
+        return;
+    }
+    int x=pt.x,y=pt.y;
+    if (now<gold_fx.landed) {
+        float t=1.f-(gold_fx.landed-now)/740.f;
+        y-=(int)(146*(1-t*t));
+        x+=(int)(9*sinf(t*6.283185f));
+    }
+    halo(x,y,29,29,RGB(137,88,15));
+    rect(x-20,y-17,40,40,RGB(164,86,9),40);
+    rect(x-20,y-20,40,40,RGB(255,237,133),40);
+    rect(x-17,y-17,34,34,RGB(223,137,12),34);
+    rect(x-14,y-14,28,28,gold,28);
+    label(x-14,y-15,28,30,normal,RGB(136,71,2),true,L"¥");
+    sparkle(x+15,y-16,5+(int)(2*sinf(now*.006f)),RGB(255,250,192));
+    int left=max(2,min(894,x-32));
+    rect(left,y-55,64,26,RGB(54,37,8),12);
+    label(left,y-55,64,26,small,gold,true,L"×%d",amount);
 }
 static void aquarium_marks(void) {
     POINT sleepers[TANK_CAPACITY];
@@ -204,7 +278,7 @@ static void aquarium_marks(void) {
         if (g.pet[i].health!=1) continue;
         POINT center={2*(f->x-g.tank.camera.x)/UNIT,2*(f->y-g.tank.camera.y)/UNIT};
         if (center.x<0 || center.x>=960 || center.y<0 || center.y>=640) {
-            mark_direction(center,true,sleepers,&sleeping_count);
+            mark_direction(center,SLEEP_GUIDE,sleepers,&sleeping_count);
             continue;
         }
         // Distance from the mouth to the crown in each mesh's local pixels.
@@ -227,7 +301,7 @@ static void aquarium_marks(void) {
         POINT pt=drop_point(k);
         int x=pt.x,y=pt.y;
         if (x<0 || x>=960 || y<0 || y>=640) {
-            mark_direction(pt,false,arrows,&used);
+            mark_direction(pt,MEAT_GUIDE,arrows,&used);
             continue;
         }
         halo(x,y,28,23,RGB(117,71,66));
@@ -238,18 +312,21 @@ static void aquarium_marks(void) {
         sparkle(x+18,y-15,6+(int)(2*sinf(now*.005f)),RGB(255,211,133));
     }
 }
-static void care_window(void) {
-    count=0;
+static void dim_overlay(BYTE opacity) {
     HDC shade=CreateCompatibleDC(screen);
     HBITMAP pixel=CreateCompatibleBitmap(screen,1,1);
     if (shade && pixel) {
         HGDIOBJ old=SelectObject(shade,pixel);
         SetPixel(shade,0,0,RGB(1,6,14));
-        AlphaBlend(screen,0,0,960,640,shade,0,0,1,1,(BLENDFUNCTION){AC_SRC_OVER,0,178,0});
+        AlphaBlend(screen,0,0,960,640,shade,0,0,1,1,(BLENDFUNCTION){AC_SRC_OVER,0,opacity,0});
         SelectObject(shade,old);
     }
     if (pixel) DeleteObject(pixel);
     if (shade) DeleteDC(shade);
+}
+static void care_window(void) {
+    count=0;
+    dim_overlay(178);
     rect(170,124,620,392,RGB(52,105,119),34);
     rect(172,126,616,388,RGB(13,32,48),32);
     if (sale_uid) {
@@ -327,9 +404,15 @@ static void tank_double(int x,int y) {
     } else notice("投喂间隔为 3 秒");
 }
 static void tank_release(int x,int y) {
+    bool coin=tap.coin;
+    tap.coin=false;
     down=0;
     if (touch.held) { touch.held=false; return; }
     if (dragged || abs(x-dx)>=10 || abs(y-swipe_y)>=10) return;
+    if (coin) {
+        if (gold_at(x,y)) take_gold();
+        return;
+    }
     if (tap.drop>=0) {
         if (drop_at(x,y)==tap.drop) {
             memory_index=tap.drop;

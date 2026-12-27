@@ -156,7 +156,8 @@ static void draw(DWORD ms) {
     bool jelly=models[look.kind].motion==JELLY;
     caption(692,432,150,32,2,ink,false,jelly?L"触手长度":models[look.kind].motion==TURTLE?L"四肢与尾长":models[look.kind].motion==SEAHORSE?L"卷尾长度":L"尾型");
     static const WCHAR *lengths[]={L"原始长度",L"+20%",L"−20%",L"+40%"};
-    caption(934,432,132,32,1,mint,true,lengths[look.tail]);
+    static const WCHAR *shapes[]={L"原始轮廓",L"宽扇形",L"短圆形",L"流线长尾"};
+    caption(934,432,132,32,1,mint,true,models[look.kind].tail_root?shapes[look.tail]:lengths[look.tail]);
     for (int i=0;i<4;i++) {
         int x=692+97*i;
         chip(TAIL+i,x,478,90,58,look.tail==i);
