@@ -31,10 +31,51 @@ int main(int argc,char **argv) {
     HANDLE process=GetCurrentProcess();
     DWORD baseline=GetGuiResources(process,GR_GDIOBJECTS);
     for (int cycle=0;cycle<2;cycle++) {
+        // Restore an actual paid draw in a fresh window, including its modal state.
+        game_new(&g,time(NULL));
+        assert(!buy_blind_box(&g));
+        uint32_t uid=g.box_prize.uid;
+        assert(write_save(&g));
+        memset(&g,0,sizeof g);
+        assert(read_save(primary,&g));
         HWND w=CreateWindowW(wc.lpszClassName,L"Paint check",WS_POPUP,0,0,960,640,
                              NULL,NULL,wc.hInstance,NULL);
         assert(w);
         KillTimer(w,1);
+        paint_once(w);
+        assert(page==SHOP && product==BOX_SLOT && g.box_prize.uid==uid);
+        assert(button_at(650,515)==KEEP_PRIZE && button_at(320,515)==SELL_PRIZE);
+        frame(w); paint_once(w); // Warm both alternating display surfaces.
+        DWORD modal_handles=GetGuiResources(process,GR_GDIOBJECTS);
+        ULONGLONG dialog_start=GetTickCount64();
+        for (int i=0;i<120;i++) { frame(w); paint_once(w); }
+        printf("Prize dialog: 120 frames in %d ms\n",(int)(GetTickCount64()-dialog_start));
+        assert(GetGuiResources(process,GR_GDIOBJECTS)==modal_handles);
+        SendMessageW(w,WM_LBUTTONDOWN,0,MAKELPARAM(650,515));
+        SendMessageW(w,WM_LBUTTONUP,0,MAKELPARAM(650,515));
+        assert(!g.box_prize.uid && g.pet[STARTERS].uid==uid && g.coins==50);
+        box_closes=GetTickCount64();
+        now=box_closes;
+        until=0;
+        paint_once(w);
+        // The Keep button overlaps the next purchase after the lid closes.
+        SendMessageW(w,WM_LBUTTONDBLCLK,0,MAKELPARAM(650,515));
+        SendMessageW(w,WM_LBUTTONUP,0,MAKELPARAM(650,515));
+        assert(!g.box_prize.uid && g.coins==50);
+        SendMessageW(w,WM_LBUTTONDOWN,0,MAKELPARAM(650,515));
+        SendMessageW(w,WM_LBUTTONUP,0,MAKELPARAM(650,515));
+        assert(g.box_prize.uid && g.coins==0);
+        box_started=GetTickCount64()-PRIZE_READY;
+        frame(w);
+        paint_once(w);
+        SendMessageW(w,WM_LBUTTONDOWN,0,MAKELPARAM(320,515));
+        SendMessageW(w,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(480,350));
+        SendMessageW(w,WM_LBUTTONUP,0,MAKELPARAM(320,515));
+        assert(g.box_prize.uid && !g.coins);
+        action(SELL_PRIZE);
+        assert(!g.box_prize.uid && g.coins==50);
+        product=0;
+        show(TANK);
         show(GALLERY);
         frame(w);
         paint_once(w);

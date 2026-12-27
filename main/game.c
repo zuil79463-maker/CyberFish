@@ -78,10 +78,13 @@ void game_new(Game *g, int64_t now) {
 }
 bool game_valid(const Game *g) {
     int n = g->tank.count;
+    int reserved=!!g->hatch+!!g->box_prize.uid;
+    if (n<0 || n>TANK_CAPACITY-reserved || g->drops<0 || g->drops>MAX_DROPS-n-reserved)
+        return false;
     const Pet *prize=&g->box_prize;
     if (prize->uid && (prize->uid>g->serial || (unsigned)prize->species>=SPECIES ||
         (unsigned)prize->trait>=TRAITS || !prize->genes || (prize->genes & ~ACTIVE_GENES) ||
-        prize->health!=100 || prize->name[16] || n+!!g->hatch>=TANK_CAPACITY)) return false;
+        prize->health!=100 || prize->name[16] || prize->age || prize->xp || prize->full!=80)) return false;
     const Journal *j=&g->journal;
     if ((unsigned)j->memories>HISTORY || (unsigned)j->events>EVENTS ||
         j->bank<0 || j->bank>(int64_t)BANK_LIMIT*BANK_UNIT) return false;
@@ -89,9 +92,9 @@ bool game_valid(const Game *g) {
         if ((unsigned)j->past[i].species>=SPECIES || (unsigned)j->past[i].trait>=TRAITS || j->past[i].name[16]) return false;
     for (int i=0;i<j->events;i++)
         if ((unsigned)j->log[i].kind>AWAY || (unsigned)j->log[i].species>=SPECIES) return false;
-    if (n < 0 || n > TANK_CAPACITY || g->drops < 0 || g->drops > MAX_DROPS-n-!!g->hatch || g->stored < 0 || g->stored > BOX || g->coins < 0 || g->stamp <= 0 ||
+    if (g->stored < 0 || g->stored > BOX || g->coins < 0 || g->stamp <= 0 ||
         (unsigned)g->meal>=3 || g->stock[0]<0 || g->stock[1]<0 || g->stock[2]<0 || !g->tank.random ||
-        (g->hatch && (n >= TANK_CAPACITY || (unsigned)g->embryo >= SPECIES || (unsigned)g->trait >= TRAITS)))
+        (g->hatch && ((unsigned)g->embryo >= SPECIES || (unsigned)g->trait >= TRAITS)))
         return false;
     for (int k=0;k<g->drops;k++) {
         const Drop *d=&g->drop[k];
@@ -101,7 +104,7 @@ bool game_valid(const Game *g) {
     }
     for (int i = 0; i < n + g->stored; i++) {
         const Pet *p = g->pet + i;
-        if (!p->uid || p->uid > g->serial || (unsigned)p->species >= SPECIES ||
+        if (!p->uid || p->uid==prize->uid || p->uid > g->serial || (unsigned)p->species >= SPECIES ||
             (unsigned)p->trait >= TRAITS || p->name[16] || p->age < 0 || p->health < 1 ||
             p->health > 100 || (unsigned)p->slept > SLEEP_LIMIT || (unsigned)p->full > 100 || p->xp < 0)
             return false;
@@ -127,11 +130,18 @@ bool species_unlocked(const Game *g, int species) {
             return true;
     return false;
 }
-static const char *arrival_error(const Game *g,int cost) {
-    if (g->tank.count + !!g->hatch >= TANK_CAPACITY)
+// Both a paid draw and an incubating egg reserve a swimmer and a future drop.
+static const char *space_error(const Game *g,bool accepting_prize) {
+    int occupied=g->tank.count+!!g->hatch+(!accepting_prize && g->box_prize.uid);
+    if (occupied>=TANK_CAPACITY)
         return "鱼缸已满或有预留位置";
-    if (g->drops + g->tank.count + !!g->hatch >= MAX_DROPS)
+    if (g->drops+occupied>=MAX_DROPS)
         return "请先拾取肉块";
+    return NULL;
+}
+static const char *arrival_error(const Game *g,int cost) {
+    const char *error=space_error(g,false);
+    if (error) return error;
     return g->coins < cost ? "金币不足" : NULL;
 }
 const char *fusion_error(const Game *g,const int slots[3]) {
@@ -189,7 +199,7 @@ const char *resolve_box(Game *g,bool keep) {
     Pet p=g->box_prize;
     if (!p.uid) return "没有待处理的盲盒";
     if (keep) {
-        const char *error=arrival_error(g,0);
+        const char *error=space_error(g,true);
         if (error) return error;
         log_event(g,g->stamp,ARRIVAL,p.uid,p.species);
         add(g,p);
@@ -258,9 +268,8 @@ const char *transfer(Game *g, int index) {
         g->pet[index] = g->pet[--n];
         g->stored++;
     } else {
-        if (n + g->drops + !!g->hatch >= MAX_DROPS) return "请先拾取肉块";
-        if (n + !!g->hatch >= TANK_CAPACITY)
-            return "鱼缸已满";
+        const char *error=space_error(g,false);
+        if (error) return error;
         g->pet[index] = g->pet[n++];
         g->stored--;
     }
@@ -277,9 +286,8 @@ const char *breeding_error(const Game *g, int a, int b) {
         return "不能重复选同一只";
     if (g->hatch)
         return "正在孵化";
-    if (g->tank.count+g->drops >= MAX_DROPS) return "请先拾取肉块";
-    if (g->tank.count >= TANK_CAPACITY)
-        return "请先腾出一个位置";
+    const char *space=space_error(g,false);
+    if (space) return space;
     const Pet *x = g->pet + a, *y = g->pet + b;
     if (x->species != y->species)
         return "必须是相同品种";

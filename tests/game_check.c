@@ -286,6 +286,14 @@ static void check_blind_box(void) {
     g.hatch=0;
     assert(!buy_blind_box(&g) && buy_blind_box(&g) && g.coins==balance-50);
     assert(g.box_prize.uid && g.tank.count==TANK_CAPACITY-1);
+    assert(buy(&g,0) && g.coins==balance-50 && game_valid(&g));
+    g.hatch=g.stamp+3600;
+    assert(!game_valid(&g));
+    g.hatch=0;
+    uint32_t pending=g.box_prize.uid;
+    g.box_prize.uid=g.pet[0].uid;
+    assert(!game_valid(&g));
+    g.box_prize.uid=pending;
     Game loaded;
     assert(write_save(&g) && read_save(primary,&loaded));
     assert(!memcmp(&g.box_prize,&loaded.box_prize,sizeof(Pet)));
@@ -298,6 +306,13 @@ static void check_blind_box(void) {
     assert(fp && fwrite(&prior,offsetof(Snapshot,game)+V15_SIZE,1,fp)==1);
     fclose(fp);
     assert(read_save(primary,&loaded) && !loaded.box_prize.uid && loaded.tank.count==TANK_CAPACITY);
+    game_new(&g,1800000000);
+    g.coins=5000;
+    while (g.tank.count<TANK_CAPACITY-2) assert(!buy(&g,0));
+    g.hatch=g.stamp+3600;
+    assert(!buy_blind_box(&g) && game_valid(&g));
+    assert(advance(&g,g.hatch) && g.tank.count==TANK_CAPACITY-1 && game_valid(&g));
+    assert(!resolve_box(&g,true) && g.tank.count==TANK_CAPACITY && game_valid(&g));
     unsigned seen=0;
     int counts[4]={0};
     for (int i=0;i<3000;i++) {

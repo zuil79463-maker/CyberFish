@@ -91,6 +91,9 @@ enum { BOX_SLOT=SPECIES, OPEN_BLIND_BOX=47, KEEP_PRIZE=48, SELL_PRIZE=49,
 static uint64_t box_started, box_closes;
 static int prize_press;
 static bool box_busy(void) { return g.box_prize.uid || (page==SHOP && product==BOX_SLOT && now<box_closes); }
+static bool prize_ready(void) {
+    return g.box_prize.uid && now-box_started>=PRIZE_READY;
+}
 static float lid_height(void) {
     float t=g.box_prize.uid ? min(1.f,(now-box_started)/(float)LID_RISE)
                            : now<box_closes ? (box_closes-now)/(float)LID_CLOSE : 0.f;
@@ -495,8 +498,8 @@ static void frame(HWND w) {
     dirty |= step_tank(ms,(MotionInput){x,y,true});
     if (dirty || now >= save_at)
         save();
-    // A minimized tank still ages and consumes food, but needs no raster pass.
-    if (page==TANK && !preview.active && IsIconic(w)) return;
+    // Keep simulation and saving alive without rasterizing a hidden tank or shop.
+    if ((page==TANK || page==SHOP) && !panel.active && !preview.active && IsIconic(w)) return;
     if (preview.active) {
         update_preview(ms);
         if (preview.active) {
@@ -529,7 +532,7 @@ static void frame(HWND w) {
                 memset(image,0,sizeof image);
                 reset_damage();
             }
-            if (g.box_prize.uid)
+            if (g.box_prize.uid && now-box_started>=PRIZE_SHOW)
                 render_variant(g.box_prize.species,yaw,tick,256,g.box_prize.genes,gallery_band);
             else if (!box_slot(product)) render_variant(stage_species(),yaw,tick,256,stage_genes(*stage_index()),gallery_band);
         }
@@ -651,9 +654,10 @@ static void pedestal(int shift) {
         stage_model(pixels,backdrop,H,*stage_index(),shift,image);
         if (stage_count()>1)
             stage_model(pixels,backdrop,H,adjacent(dir),shift+dir*PAGE_STEP,preview_mesh);
-    } else if (box_slot(product))
-        draw_blind_box(pixels,W/2+shift,gallery_time,1.f,lid_height());
-    else if (page == BAIT)
+    } else if (box_slot(product)) {
+        // The settled prize card completely covers the case and its light beams.
+        if (!prize_ready()) draw_blind_box(pixels,W/2+shift,gallery_time,1.f,lid_height());
+    } else if (page == BAIT)
         draw_bait_model(pixels,W/2+shift,bait,gallery_time);
     else if (!preview.active)
         paint_mesh(pixels,H,image,W/2+shift,center_y,scale,extent,shadow);
@@ -681,7 +685,7 @@ static void shop(void) {
     rect(42,442,876,146,RGB(14,31,46),22);
     WCHAR text[60];
     if (box_slot(product)) {
-        if (box_busy()) {
+        if (box_busy() && !prize_ready()) {
             count=0;
             float h=lid_height();
             for (int i=0;i<18;i++) {
@@ -1147,7 +1151,7 @@ static void offer_sale(uint32_t uid) {
 }
 static void action(int id) {
     if (box_busy()) {
-        if (!g.box_prize.uid || now-box_started<PRIZE_READY ||
+        if (!prize_ready() ||
             (id!=KEEP_PRIZE && id!=SELL_PRIZE)) return;
         Game next=g;
         const char *error=resolve_box(&next,id==KEEP_PRIZE);
@@ -1156,7 +1160,8 @@ static void action(int id) {
         g=next;
         count=prize_press=0;
         box_closes=now+LID_CLOSE;
-        notice(id==KEEP_PRIZE?"已加入鱼缸":"已卖掉   +50 金币");
+        if (id==KEEP_PRIZE) notice("已加入鱼缸");
+        else swprintf(note,sizeof note/sizeof *note,L"已卖掉   +%d 金币",SALE_PRICE);
         until=now+850;
         return;
     }
@@ -1500,9 +1505,9 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         SetTimer(w, 1, 16, NULL);
         return 0;
     case WM_TIMER:
-        if (page==TANK && !preview.active && IsIconic(w)) {
+        if ((page==TANK || page==SHOP) && !panel.active && !preview.active && IsIconic(w)) {
             if (GetTickCount64()-last>=80) frame(w);
-        } else if (box_busy() || page==TANK || panel.active || effects_active() || slide_left ||
+        } else if ((box_busy() && !prize_ready()) || page==TANK || panel.active || effects_active() || slide_left ||
                    (down && stage_page(page)) || preview.active || transitioning ||
                    sheet_visible() || demo.active || GetTickCount64()-last>=45)
             frame(w);
@@ -1518,6 +1523,9 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (panel.active || sheet_left || preview.active) return 0;
         if (x < 0 || x >= 960 || y < 0 || y >= 640)
             return 0;
+        // The second half of a double-click on Keep may arrive after the
+        // lid closes, when the same coordinates would purchase another draw.
+        if (msg==WM_LBUTTONDBLCLK && box_slot(product) && button_at(x,y)==OPEN_BLIND_BOX) return 0;
         if (box_busy()) {
             prize_press=button_at(x,y);
             if (prize_press==KEEP_PRIZE || prize_press==SELL_PRIZE) SetCapture(w);
@@ -1569,6 +1577,7 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_MOUSEMOVE:
+        if (prize_press && button_at(x,y)!=prize_press) prize_press=0;
         if (page==BOXPAGE && down) {
             box_hold(GetTickCount64());
             box_drag.x=x;
