@@ -2,6 +2,11 @@
 #include "fish/model.h"
 #include <stdbool.h>
 
+#ifdef ESP_PLATFORM
+enum { TANK_CAPACITY=SPECIES };
+#else
+enum { TANK_CAPACITY=30 };
+#endif
 enum { TANK_W = 960, TANK_H = 640, UNIT = 256 };
 typedef struct {
     int x, y;
@@ -24,7 +29,7 @@ typedef struct {
 typedef struct {
     int count;
     Camera camera;
-    FishInstance fish[SPECIES];
+    FishInstance fish[TANK_CAPACITY];
     uint32_t random;
 } Aquarium;
 bool aquarium_stock(Aquarium *a, uint32_t seed, const int *species, int count);

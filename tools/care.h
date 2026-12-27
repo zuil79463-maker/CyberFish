@@ -1,5 +1,5 @@
 #pragma once
-static void portrait(int kind,int x,int y);
+static void portrait(int kind,uint32_t dna,int x,int y);
 enum { TEST_GOLD=1000 };
 static bool upgrade_open;
 static int quoted_cost;
@@ -15,17 +15,121 @@ static int pet_by_id(uint32_t uid) {
         if (g.pet[i].uid==uid) return i;
     return -1;
 }
+static struct {
+    uint64_t start, reward, heart, last_move, fright;
+    int x,y;
+    bool held, bond_gain;
+} touch;
+typedef struct {
+    uint64_t born;
+    int x,y,mode,life;
+} Wave;
+static Wave waves[10];
+static int wave_slot;
+static void emit_wave(int mode) {
+    uint64_t tick=GetTickCount64();
+    Wave *last_wave=waves+wave_slot;
+    int x=g.tank.camera.x*2/UNIT+max(0,min(959,touch.x));
+    int y=g.tank.camera.y*2/UNIT+max(0,min(639,touch.y));
+    int gap=mode<0?140:mode==2?195:470;
+    if (mode==last_wave->mode && last_wave->life && tick-last_wave->born<(unsigned)gap) return;
+    wave_slot=(wave_slot+1)%10;
+    waves[wave_slot]=(Wave){tick,x,y,mode,mode<0?810:mode?1440:650};
+}
+static void attract(int mode) {
+    emit_wave(mode);
+    food.pointer_x=g.tank.camera.x/UNIT+max(0,min(959,touch.x))/2;
+    food.pointer_y=g.tank.camera.y/UNIT+max(0,min(639,touch.y))/2;
+    food.gesture=mode;
+    food.attention=mode<0?750:mode?220:500;
+}
+static bool interact(void) {
+    if (!down || page!=TANK || tap.drop>=0 || tap.pressed || preview.active) return false;
+    if (now<touch.fright) { attract(-1); return false; }
+    if (now-touch.start<420 && !dragged) return false;
+    touch.held=true;
+    attract(dragged?2:1);
+    if (now<touch.reward || now-touch.start<650) return false;
+    for (int i=0;i<g.tank.count;i++) {
+        Pet *p=g.pet+i;
+        FishInstance *f=g.tank.fish+i;
+        if (!f->pace || abs(f->x/UNIT-food.pointer_x)+abs(f->y/UNIT-food.pointer_y)>62) continue;
+        if (p->bond>=100 && p->mood>=100) continue;
+        touch.bond_gain=p->bond<100;
+        p->bond=min(100,p->bond+1);
+        p->mood=min(100,p->mood+(p->bond>=60?5:2));
+        record_pet(&g,p,g.stamp);
+        touch.reward=now+30000;
+        touch.heart=now+1100;
+        return true;
+    }
+    return false;
+}
+// Composite on a separate surface so the renderer's clean tiles never retain a wave.
+static DWORD (*water_frame(void))[WIDTH*2] {
+    static DWORD water[HEIGHT*2][WIDTH*2];
+    bool active=false;
+    for (int k=0;k<10;k++) {
+        Wave w=waves[k];
+        if (!w.life || now<w.born || now-w.born>=(unsigned)w.life) continue;
+        float t=(float)(now-w.born)/w.life;
+        bool startled=w.mode<0;
+        float radius=4.f+(startled?152.f:w.mode?83.f:38.f)*t*(1.7f-.7f*t);
+        float fade=(1.f-t)*(1.f-t)*min(1.f,t*12.f);
+        int cx=w.x-g.tank.camera.x*2/UNIT,cy=w.y-g.tank.camera.y*2/UNIT;
+        int bound=(int)radius+10;
+        if (cx+bound<0 || cx-bound>=960 || cy+bound<0 || cy-bound>=640) continue;
+        if (!active) { memcpy(water,tank_image,sizeof water); active=true; }
+        for (int y=max(0,cy-bound);y<=min(639,cy+bound);y++) {
+            float dy=(y-cy)*1.19f;
+            for (int x=max(0,cx-bound);x<=min(959,cx+bound);x++) {
+                float dx=x-cx,d2=dx*dx+dy*dy;
+                float inner=max(0.f,radius-21.f);
+                if (d2<inner*inner || d2>(radius+9.f)*(radius+9.f)) continue;
+                float dist=sqrtf(d2),d=dist-radius;
+                float crest=max(0.f,1.f-fabsf(d)*.49f);
+                float glow=max(0.f,1.f-fabsf(d)*.12f);
+                float echo=max(0.f,1.f-fabsf(d+11.f)*.32f);
+                float light=fade*(crest*.65f+glow*glow*.29f+echo*.38f);
+                if (light<.004f) continue;
+                float shift=fade*(glow*d-echo*2.f)/max(1.f,dist);
+                int sx=max(0,min(959,x+(int)roundf(dx*shift)));
+                int sy=max(0,min(639,y+(int)roundf(dy*shift)));
+                DWORD c=(sx==x && sy==y)?water[y][x]:tank_image[sy][sx];
+                unsigned red=((c>>16)&255)+(unsigned)(light*(startled?255:89));
+                unsigned green=((c>>8)&255)+(unsigned)(light*(startled?161:215));
+                unsigned blue=(c&255)+(unsigned)(light*(startled?90:245));
+                water[y][x]=(min(255u,red)<<16)|(min(255u,green)<<8)|min(255u,blue);
+            }
+        }
+    }
+    return active?water:tank_image;
+}
+static void ripple(void) {
+    int x=2*(food.pointer_x-g.tank.camera.x/UNIT),y=2*(food.pointer_y-g.tank.camera.y/UNIT);
+    if (now<touch.heart) label(x-60,y-110+(int)(touch.heart-now)/16,120,38,normal,mint,true,touch.bond_gain?L"亲密 +1":L"心情提升");
+}
 static bool advance_world(int64_t t) {
     if (t<=g.stamp) return false;
-    int old=g.drops;
+    int old=g.drops, before=g.tank.count;
     uint32_t uid=g.tank.count ? g.pet[selected].uid : 0;
     bool changed=advance(&g,t);
+    // A hatch inserts a new active pet immediately before all stored donors.
+    if (page==FUSION && old==g.drops && g.tank.count>before) {
+        int added=g.tank.count-before;
+        for (int k=0;k<3;k++)
+            if (pairing.slot[k]>=before) pairing.slot[k]+=added;
+        if (pairing.drag>=before) pairing.drag+=added;
+        if (pairing.candidate>=before) pairing.candidate+=added;
+    }
     if (old!=g.drops) {
         int i=pet_by_id(uid);
         selected=i<0 ? 0 : i;
         count=down=0;
+        box_drag.held=false;
+        sale_uid=0;
         tap.pending=0;
-        if (page==PAIR) show(PAIR);
+        if (page==PAIR || page==FUSION) show(page);
         if (preview.active || (i<0 && page!=SHOP && page!=BAIT && page!=PAIR)) {
             upgrade_open=false;
             show(TANK);
@@ -93,7 +197,7 @@ static void mark_direction(POINT target,bool sleeping,POINT *arrows,int *used) {
     edge_arrow(at,target,sleeping);
 }
 static void aquarium_marks(void) {
-    POINT sleepers[SPECIES];
+    POINT sleepers[TANK_CAPACITY];
     int sleeping_count=0;
     for (int i=0;i<g.tank.count;i++) {
         FishInstance *f=&g.tank.fish[i];
@@ -148,10 +252,21 @@ static void care_window(void) {
     if (shade) DeleteDC(shade);
     rect(170,124,620,392,RGB(52,105,119),34);
     rect(172,126,616,388,RGB(13,32,48),32);
-    if (memory_index>=0) {
+    if (sale_uid) {
+        int i=sale_index(&g,sale_uid);
+        if (i<0) { sale_uid=0; return; }
+        Pet *p=g.pet+i;
+        label(214,159,525,48,title,white,false,L"售卖宠物");
+        portrait(p->species,p->genes,215,232);
+        label(312,221,434,44,normal,mint,false,L"%.11ls   ·   Lv.%d",name(p),level(p));
+        label(312,269,434,35,small,muted,false,L"#%04u    ·    %ls    ·    %lld 天",p->uid,species[p->species],p->age/DAY);
+        label(216,336,526,42,normal,RGB(255,205,104),false,L"获得 %d 金币    ·    售出后无法找回",SALE_PRICE);
+        button(216,416,206,26,L"取消",false);
+        button(438,416,306,46,L"确认售卖",true);
+    } else if (memory_index>=0) {
         Pet *p=&g.drop[memory_index].pet;
         label(212,151,550,50,title,white,false,L"曾在这里游过");
-        portrait(p->species,215,225);
+        portrait(p->species,p->genes,215,225);
         label(310,218,440,42,normal,mint,false,L"%.12ls   ·   Lv.%d",name(p),level(p));
         label(310,264,440,36,small,muted,false,L"#%04u    %ls    ·    %ls",p->uid,species[p->species],traits[p->trait]);
         label(216,324,530,38,normal,white,false,L"相伴 %lld 天 %lld 小时    ·    亲密 %d    ·    %lld XP",
@@ -161,7 +276,7 @@ static void care_window(void) {
         Pet *p=&g.pet[selected];
         Experience xp=experience(p);
         label(214,159,525,48,title,white,false,L"金币升级");
-        portrait(p->species,215,232);
+        portrait(p->species,p->genes,215,232);
         label(312,222,420,44,normal,mint,false,L"%.9ls   ·   Lv.%d → Lv.%d",name(p),xp.level,xp.level+1);
         label(312,271,424,35,small,muted,false,L"补足 %lld XP    ·    每 25 XP 收 1 金币",xp.required-xp.earned);
         label(216,337,526,40,normal,RGB(255,205,104),false,L"花费 %d 金币    ·    当前余额 %d",quoted_cost,g.coins);
@@ -213,6 +328,7 @@ static void tank_double(int x,int y) {
 }
 static void tank_release(int x,int y) {
     down=0;
+    if (touch.held) { touch.held=false; return; }
     if (dragged || abs(x-dx)>=10 || abs(y-swipe_y)>=10) return;
     if (tap.drop>=0) {
         if (drop_at(x,y)==tap.drop) {
@@ -227,5 +343,5 @@ static void tank_release(int x,int y) {
         tap.pending=tap.pressed;
         tap.deadline=GetTickCount64()+GetDoubleClickTime();
         tap.x=x; tap.y=y;
-    } else if (!tap.pressed && i<0) menu=!menu;
+    } else if (!tap.pressed && i<0) { menu=!menu; attract(0); }
 }

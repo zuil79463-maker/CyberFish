@@ -2,8 +2,33 @@
 #include "game.h"
 #include <stdio.h>
 #include <stddef.h>
-_Static_assert(sizeof(Pet)==104 && offsetof(Pet,slept)==100,"v4 Windows pet layout");
-#define LEGACY_SIZE offsetof(Game,incubation)
+#include <string.h>
+_Static_assert(offsetof(Pet,genes)==36 && sizeof(Pet)==104 && offsetof(Pet,slept)==100,"v4 Windows pet layout");
+// v1-v12: 13 swimmer slots and 28 pet slots. The payload from stored
+// onward is byte-identical, but its offset changed with the larger arrays.
+enum { OLD_TANK=13, OLD_BOX=15, OLD_PETS=OLD_TANK+OLD_BOX, SAVE_VERSION=14 };
+// v13 already has 30 swimmers. Only the pet array grew in v14.
+#define BOX_DELTA ((BOX-OLD_BOX)*sizeof(Pet))
+#define V13_STORED (offsetof(Game,stored)-BOX_DELTA)
+_Static_assert(TANK_CAPACITY==30 && V13_STORED==offsetof(Game,pet)+45*sizeof(Pet),"v13 slots");
+typedef struct {
+    int count;
+    Camera camera;
+    FishInstance fish[OLD_TANK];
+    uint32_t random;
+} OldTank;
+typedef struct { OldTank tank; Pet pet[OLD_PETS]; } OldSlots;
+#define SLOT_DELTA (offsetof(Game,stored)-sizeof(OldSlots))
+#define LEGACY_SIZE (offsetof(Game,incubation)-SLOT_DELTA)
+_Static_assert(sizeof(Game)-SLOT_DELTA==47976,"v12 Windows payload");
+static bool import_tank(Aquarium *dst,const OldTank *src,int stored) {
+    if ((unsigned)src->count>OLD_TANK || (unsigned)stored>OLD_BOX) return false;
+    dst->count=src->count;
+    dst->camera=src->camera;
+    dst->random=src->random;
+    memcpy(dst->fish,src->fish,sizeof src->fish);
+    return true;
+}
 #include <wchar.h>
 #include <windows.h>
 typedef struct {
@@ -31,8 +56,8 @@ typedef struct {
     uint16_t name[17];
 } PetV1;
 typedef struct {
-    Aquarium tank;
-    PetV1 pet[PETS];
+    OldTank tank;
+    PetV1 pet[OLD_PETS];
     int stored, coins, stock[3], meals;
     uint32_t serial, parents[2];
     int64_t stamp, day, hatch;
@@ -55,12 +80,13 @@ static int64_t migrate_xp(int64_t old, unsigned version) {
     return total + old;
 }
 static bool migrate_game(Game *g, const GameV1 *src) {
-    *g = (Game){.tank = src->tank, .stored = src->stored, .coins = src->coins,
+    *g = (Game){.stored = src->stored, .coins = src->coins,
                 .meals = src->meals, .serial = src->serial, .stamp = src->stamp,
                 .day = src->day, .hatch = src->hatch, .embryo = src->embryo, .trait = src->trait};
+    if (!import_tank(&g->tank,&src->tank,g->stored)) return false;
     memcpy(g->parents, src->parents, sizeof g->parents);
     memcpy(g->stock, src->stock, sizeof g->stock);
-    for (int i = 0; i < PETS; i++) {
+    for (int i = 0; i < OLD_PETS; i++) {
         const PetV1 *p = src->pet + i;
         if (p->xp < 0)
             return false;
@@ -94,9 +120,27 @@ static bool read_save(const wchar_t *path, Game *g) {
         ok = fread(&legacy, sizeof legacy, 1, fp) == 1 && fgetc(fp) == EOF &&
              s.crc == checksum(&legacy, sizeof legacy) && migrate_game(&s.game, &legacy);
     } else {
-        size_t bytes=s.version<5 ? LEGACY_SIZE : s.version==5 ? offsetof(Game,meal) : sizeof(Game);
-        ok=ok && s.version>=2 && s.version<=6 && fread(&s.game,bytes,1,fp)==1 &&
+        size_t bytes=s.version<5 ? LEGACY_SIZE : s.version==5 ? offsetof(Game,meal)-SLOT_DELTA :
+                     s.version==6 ? offsetof(Game,journal)-SLOT_DELTA :
+                     s.version==7 ? offsetof(Game,hatched)-SLOT_DELTA :
+                     s.version<=12 ? sizeof(Game)-SLOT_DELTA :
+                     s.version==13 ? sizeof(Game)-BOX_DELTA : sizeof(Game);
+        ok=ok && s.version>=2 && s.version<=SAVE_VERSION && fread(&s.game,bytes,1,fp)==1 &&
            fgetc(fp)==EOF && s.crc==checksum(&s.game,bytes);
+        if (ok && s.version<=12) {
+            OldSlots old;
+            memcpy(&old,&s.game,sizeof old);
+            unsigned char *raw=(unsigned char *)&s.game;
+            memmove(raw+offsetof(Game,stored),raw+sizeof old,bytes-sizeof old);
+            memset(raw,0,offsetof(Game,stored));
+            ok=import_tank(&s.game.tank,&old.tank,s.game.stored);
+            memcpy(s.game.pet,old.pet,sizeof old.pet);
+        } else if (ok && s.version==13) {
+            unsigned char *raw=(unsigned char *)&s.game;
+            memmove(raw+offsetof(Game,stored),raw+V13_STORED,bytes-V13_STORED);
+            memset(raw+V13_STORED,0,BOX_DELTA);
+            ok=(unsigned)s.game.stored<=OLD_BOX;
+        }
         if (ok && s.version<5)
             for (int i=0;i<PETS;i++) s.game.pet[i].slept=0;
         ok=ok && game_valid(&s.game);
@@ -104,10 +148,72 @@ static bool read_save(const wchar_t *path, Game *g) {
             for (int i=0;i<s.game.tank.count+s.game.stored;i++)
                 s.game.pet[i].xp=migrate_xp(s.game.pet[i].xp,s.version);
     }
+    if (ok && s.version<7) {
+        for (int i=0;i<s.game.tank.count+s.game.stored;i++) {
+            Pet *p=s.game.pet+i;
+            p->genes=0;
+            record_pet(&s.game,p,0);
+        }
+        for (int i=0;i<s.game.drops;i++) {
+            s.game.drop[i].pet.genes=0;
+            remember(&s.game,&s.game.drop[i].pet);
+        }
+    }
+    if (ok && s.version<8) {
+        Game *old=&s.game;
+        for (int i=0;i<SPECIES;i++) {
+            Discovery *d=old->journal.book+i;
+            old->hatched[i][BODY]=d->colors&254;
+            old->hatched[i][FIN]=d->fins&254;
+        }
+        for (int i=0;i<old->tank.count+old->stored;i++)
+            if (old->pet[i].parents[0]) record_hatch(old,old->pet+i);
+        for (int i=0;i<old->journal.memories;i++)
+            if (old->journal.past[i].parents[0]) record_hatch(old,old->journal.past+i);
+        for (int i=0;i<old->drops;i++)
+            if (old->drop[i].pet.parents[0]) record_hatch(old,&old->drop[i].pet);
+    }
     if (ok && s.version<5) {
         s.game.legacy_grace=1;
         if (s.game.hatch) s.game.incubation=DAY;
         for (int i=0;i<s.game.tank.count;i++) refresh_pet(&s.game,i);
+    }
+    // v1-v8 stored the deadline as pairing time plus 72 hours.
+    if (ok && s.version<9) {
+        for (int i=0;i<s.game.tank.count+s.game.stored;i++) {
+            Pet *p=&s.game.pet[i];
+            if (p->cooldown>s.game.stamp) {
+                p->cooldown-=2*DAY;
+                if (p->cooldown<=s.game.stamp) p->cooldown=0;
+            }
+        }
+    }
+    if (ok && s.version<12) {
+        Game *old=&s.game;
+        old->journal.egg&=ACTIVE_GENES;
+        if (s.version<11) for (int i=0;i<SPECIES;i++) {
+            Discovery *d=old->journal.book+i;
+            // Before v10, hatch masks also included tails. The discovery
+            // field at this offset previously held unrelated texture data.
+            d->tails=s.version==8 || s.version==9 ? old->hatched[i][TAIL]&15u : 0;
+            if (d->colors) d->tails|=1u; // Shop founders have standard tails.
+            if (d->largest>100) d->largest=100;
+            memset(old->hatched[i]+2,0,sizeof old->hatched[i]-2);
+        }
+        for (int i=0;i<PETS;i++) old->pet[i].genes&=ACTIVE_GENES;
+        for (int i=0;i<old->tank.count;i++) refresh_pet(old,i);
+        for (int i=old->tank.count;i<old->tank.count+old->stored;i++)
+            record_pet(old,old->pet+i,0);
+        for (int i=0;i<old->drops;i++) {
+            Pet *p=&old->drop[i].pet;
+            p->genes&=ACTIVE_GENES;
+            record_pet(old,p,0);
+        }
+        for (int i=0;i<old->journal.memories;i++) {
+            Pet *p=old->journal.past+i;
+            p->genes&=ACTIVE_GENES;
+            record_pet(old,p,0);
+        }
     }
     if (ok && s.version<6 && !s.game.stock[0])
         s.game.meal=s.game.stock[1]?1:s.game.stock[2]?2:0;
@@ -119,7 +225,7 @@ static bool read_save(const wchar_t *path, Game *g) {
 static bool write_save(const Game *g) {
     if (!game_valid(g))
         return false;
-    Snapshot s = {.version = 6, .game = *g};
+    Snapshot s = {.version = SAVE_VERSION, .game = *g};
     s.crc = checksum(&s.game, sizeof s.game);
     FILE *fp = _wfopen(tempfile, L"wb");
     if (!fp)

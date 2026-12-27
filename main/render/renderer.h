@@ -14,3 +14,9 @@ void render_desktop(const Aquarium *tank,const int *jaw,WriteBand write);
 #endif
 void reset_damage(void);
 int32_t sine_mdeg(int angle);
+
+void render_variant(int species,int angle,uint32_t ms,int brightness,uint32_t dna,WriteBand write);
+void swim_variant(const FishInstance *pose,uint32_t dna,WriteBand write);
+#ifdef _WIN32
+void tank_variants(const Aquarium *tank,const int *jaw,const uint32_t *dna,WriteBand write);
+#endif

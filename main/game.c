@@ -20,6 +20,7 @@ Experience experience(const Pet *p) {
     return (Experience){n, xp, n == MAX_LEVEL ? 0 : cost};
 }
 int level(const Pet *p) { return experience(p).level; }
+#include "journal.inc"
 static Pet born(Game *g, int species, int trait) {
     return (Pet){.uid = ++g->serial,
                  .species = species,
@@ -31,11 +32,12 @@ static Pet born(Game *g, int species, int trait) {
 void refresh_pet(Game *g, int i) {
     FishInstance *f = &g->tank.fish[i];
     Pet *p = &g->pet[i];
+    record_pet(g,p,g->stamp);
     f->growth = growth(p);
     if (p->health > 1) {
         if (!f->pace) f->remaining=0;
         p->slept = 0;
-        f->pace = p->health < 25 ? 55 : (int[]){115, 90, 95, 110, 100}[p->trait];
+        f->pace = p->health < 25 ? 55 : (int[]){115, 90, 95, 110, 100, 105, 76, 103}[p->trait];
         return;
     }
     if (!f->pace) return;
@@ -52,7 +54,7 @@ static void sync_tank(Game *g, int n) {
         return;
     }
     Aquarium old = g->tank;
-    int types[SPECIES];
+    int types[TANK_CAPACITY];
     for (int i = 0; i < n; i++)
         types[i] = g->pet[i].species;
     aquarium_stock(&g->tank, old.random ? old.random : 1234, types, n);
@@ -76,20 +78,27 @@ void game_new(Game *g, int64_t now) {
 }
 bool game_valid(const Game *g) {
     int n = g->tank.count;
-    if (n < 0 || n > SPECIES || g->drops < 0 || g->drops > MAX_DROPS-n-!!g->hatch || g->stored < 0 || g->stored > BOX || g->coins < 0 || g->stamp <= 0 ||
+    const Journal *j=&g->journal;
+    if ((unsigned)j->memories>HISTORY || (unsigned)j->events>EVENTS ||
+        j->bank<0 || j->bank>(int64_t)BANK_LIMIT*BANK_UNIT) return false;
+    for (int i=0;i<j->memories;i++)
+        if ((unsigned)j->past[i].species>=SPECIES || (unsigned)j->past[i].trait>=TRAITS || j->past[i].name[16]) return false;
+    for (int i=0;i<j->events;i++)
+        if ((unsigned)j->log[i].kind>AWAY || (unsigned)j->log[i].species>=SPECIES) return false;
+    if (n < 0 || n > TANK_CAPACITY || g->drops < 0 || g->drops > MAX_DROPS-n-!!g->hatch || g->stored < 0 || g->stored > BOX || g->coins < 0 || g->stamp <= 0 ||
         (unsigned)g->meal>=3 || g->stock[0]<0 || g->stock[1]<0 || g->stock[2]<0 || !g->tank.random ||
-        (g->hatch && (n >= SPECIES || (unsigned)g->embryo >= SPECIES || (unsigned)g->trait >= 5)))
+        (g->hatch && (n >= TANK_CAPACITY || (unsigned)g->embryo >= SPECIES || (unsigned)g->trait >= TRAITS)))
         return false;
     for (int k=0;k<g->drops;k++) {
         const Drop *d=&g->drop[k];
-        if ((unsigned)d->pet.species>=SPECIES || (unsigned)d->pet.trait>=5 ||
+        if ((unsigned)d->pet.species>=SPECIES || (unsigned)d->pet.trait>=TRAITS ||
             d->pet.name[16] || (unsigned)d->x>=TANK_W || (unsigned)d->y>=TANK_H)
             return false;
     }
     for (int i = 0; i < n + g->stored; i++) {
         const Pet *p = g->pet + i;
         if (!p->uid || p->uid > g->serial || (unsigned)p->species >= SPECIES ||
-            (unsigned)p->trait >= 5 || p->name[16] || p->age < 0 || p->health < 1 ||
+            (unsigned)p->trait >= TRAITS || p->name[16] || p->age < 0 || p->health < 1 ||
             p->health > 100 || (unsigned)p->slept > SLEEP_LIMIT || (unsigned)p->full > 100 || p->xp < 0)
             return false;
         if (i < n && (p->uid != g->tank.fish[i].uid || p->species != g->tank.fish[i].species))
@@ -108,22 +117,77 @@ static void add(Game *g, Pet p) {
 }
 // Both active and stored pets count, regardless of how they joined the tank.
 bool species_unlocked(const Game *g, int species) {
+    if ((unsigned)species<SPECIES && g->journal.book[species].colors) return true;
     for (int i = 0; i < g->tank.count + g->stored; ++i)
         if (g->pet[i].species == species)
             return true;
     return false;
 }
-const char *buy(Game *g, int species) {
-    if ((unsigned)species >= SPECIES)
-        return "品种无效";
-    if (g->tank.count + !!g->hatch >= SPECIES)
+static const char *arrival_error(const Game *g,int cost) {
+    if (g->tank.count + !!g->hatch >= TANK_CAPACITY)
         return "鱼缸已满或有预留位置";
     if (g->drops + g->tank.count + !!g->hatch >= MAX_DROPS)
         return "请先拾取肉块";
-    if (g->coins < PRICE)
-        return "金币不足";
+    return g->coins < cost ? "金币不足" : NULL;
+}
+const char *fusion_error(const Game *g,const int slots[3]) {
+    for (int k=0;k<3;k++) {
+        if (slots[k]<0 || slots[k]>=g->tank.count+g->stored) return "请选择三只同种宠物";
+        for (int j=0;j<k;j++)
+            if (slots[k]==slots[j]) return "每只宠物只能提供一项特征";
+        if (g->pet[slots[k]].species!=g->pet[slots[0]].species) return "请选择相同品种";
+    }
+    return arrival_error(g,FUSION_COST);
+}
+uint32_t fusion_genes(const Game *g,const int slots[3]) {
+    const int loci[]={BODY,FIN,TAIL};
+    uint32_t dna=0;
+    for (int k=0;k<3;k++)
+        dna |= gene(g->pet[slots[k]].genes,loci[k]) << (3*loci[k]);
+    return dna;
+}
+const char *fuse_pets(Game *g,const int slots[3]) {
+    const char *error=fusion_error(g,slots);
+    if (error) return error;
+    Pet baby=born(g,g->pet[slots[0]].species,rand()%TRAITS);
+    baby.genes=fusion_genes(g,slots);
+    g->coins-=FUSION_COST;
+    log_event(g,g->stamp,ARRIVAL,baby.uid,baby.species);
+    add(g,baby);
+    return NULL;
+}
+const char *buy(Game *g, int species) {
+    if ((unsigned)species >= SPECIES)
+        return "品种无效";
+    const char *error=arrival_error(g,PRICE);
+    if (error) return error;
     g->coins -= PRICE;
-    add(g, born(g, species, rand() % 5));
+    log_event(g,g->stamp,ARRIVAL,g->serial+1,species);
+    add(g, born(g, species, rand() % TRAITS));
+    return NULL;
+}
+// Compact active fish and stored pets together, keeping each survivor's pose.
+static void remove_pet(Game *g,int i) {
+    int n=g->tank.count;
+    if (g->journal.newborn==g->pet[i].uid) g->journal.newborn=0;
+    memmove(g->pet+i,g->pet+i+1,(n+g->stored-i-1)*sizeof(Pet));
+    if (i<n) {
+        memmove(g->tank.fish+i,g->tank.fish+i+1,(n-i-1)*sizeof(FishInstance));
+        g->tank.count--;
+    } else g->stored--;
+}
+int sale_index(const Game *g,uint32_t uid) {
+    for (int i=0;uid && i<g->tank.count+g->stored;i++)
+        if (g->pet[i].uid==uid) return i;
+    return -1;
+}
+const char *sell_pet(Game *g,uint32_t uid) {
+    int i=sale_index(g,uid);
+    if (i<0) return "宠物已不在鱼缸或收纳箱中";
+    if (g->coins>INT_MAX-SALE_PRICE) return "金币已满";
+    record_pet(g,g->pet+i,g->stamp);
+    remove_pet(g,i);
+    g->coins+=SALE_PRICE;
     return NULL;
 }
 bool swap_pet(Game *g, int active, int stored) {
@@ -150,7 +214,7 @@ const char *transfer(Game *g, int index) {
         g->stored++;
     } else {
         if (n + g->drops + !!g->hatch >= MAX_DROPS) return "请先拾取肉块";
-        if (n + !!g->hatch >= SPECIES)
+        if (n + !!g->hatch >= TANK_CAPACITY)
             return "鱼缸已满";
         g->pet[index] = g->pet[n++];
         g->stored--;
@@ -169,7 +233,7 @@ const char *breeding_error(const Game *g, int a, int b) {
     if (g->hatch)
         return "正在孵化";
     if (g->tank.count+g->drops >= MAX_DROPS) return "请先拾取肉块";
-    if (g->tank.count >= SPECIES)
+    if (g->tank.count >= TANK_CAPACITY)
         return "请先腾出一个位置";
     const Pet *x = g->pet + a, *y = g->pet + b;
     if (x->species != y->species)
@@ -182,12 +246,6 @@ const char *breeding_error(const Game *g, int a, int b) {
         return "健康至少 70";
     if (x->cooldown > g->stamp || y->cooldown > g->stamp)
         return "亲代冷却中";
-    for (int j = 0; j < 2; j++) {
-        uint32_t u = x->parents[j];
-        if (u == y->uid || y->parents[j] == x->uid ||
-            (u && (u == y->parents[0] || u == y->parents[1])))
-            return "亲子或有共同亲代";
-    }
     if (g->coins < breed_rule(x,y).fee)
         return "金币不足";
     return NULL;
@@ -201,11 +259,11 @@ const char *breed(Game *g, int a, int b) {
     g->coins -= rule.fee;
     g->parents[0] = x->uid;
     g->parents[1] = y->uid;
-    x->cooldown = y->cooldown = g->stamp + 3 * DAY;
+    x->cooldown = y->cooldown = g->stamp + DAY;
     g->incubation=rule.hours*3600;
     g->hatch = g->stamp + g->incubation;
     g->embryo = x->species;
-    g->trait = rand() % 4 ? (rand() % 2 ? x : y)->trait : rand() % 5;
+    inherit_genes(g,x,y);
     return NULL;
 }
 int upgrade_price(const Pet *p) {
@@ -229,6 +287,7 @@ const char *upgrade(Game *g,int i) {
 bool revive(Game *g,int i) {
     if ((unsigned)i>=(unsigned)g->tank.count || g->pet[i].health!=1 || !g->stock[2]) return false;
     Pet *p=&g->pet[i];
+    log_event(g,g->stamp,WOKEN,p->uid,p->species);
     g->stock[2]--;
     if (g->meal==2 && !g->stock[2] && g->stock[0]) g->meal=0;
     p->health+=15;
@@ -263,11 +322,15 @@ static bool age_pets(Game *g, int start, int64_t dt) {
         // Only iterate hourly boundaries until sleep. Even a years-long gap
         // then requires at most 84 iterations for a healthy, fully fed pet.
         while (p->health>1 && p->age/3600 < end/3600) {
+            earn(g,p,3600-p->age%3600);
             p->age=(p->age/3600+1)*3600;
             p->full=clamp(p->full-3,0,100);
             p->health=clamp(p->health+(p->full>60 ? 1 : p->full ? 0 : -2),1,100);
             p->mood=clamp(p->mood+(p->full>=30 ? 1 : -2),0,100);
-            if (p->health==1) changed=true;
+            if (p->health==1) {
+                log_event(g,g->stamp+dt-(end-p->age),ASLEEP,p->uid,p->species);
+                changed=true;
+            }
         }
         if (p->health==1) {
             int64_t asleep=g->legacy_grace ? 0 : p->slept+end-p->age;
@@ -276,15 +339,16 @@ static bool age_pets(Game *g, int start, int64_t dt) {
                 FishInstance *f=&g->tank.fish[i];
                 p->age=end-(asleep-SLEEP_LIMIT);
                 p->slept=SLEEP_LIMIT;
+                log_event(g,g->stamp+dt-(end-p->age),LOST,p->uid,p->species);
+                remember(g,p);
                 leave_drop(g,p,f->x/UNIT);
-                int left=--g->tank.count-i;
-                memmove(p,p+1,(left+g->stored)*sizeof *p);
-                memmove(f,f+1,left*sizeof *f);
+                remove_pet(g,i);
                 changed=true;
                 continue;
             }
             p->slept=(int)asleep;
         }
+        if (p->health>1) earn(g,p,end-p->age);
         p->age=end;
         refresh_pet(g,i++);
     }
@@ -294,6 +358,7 @@ bool advance(Game *g, int64_t now) {
     if (now <= g->stamp)
         return false;
     bool changed = false;
+    int64_t gap=now-g->stamp;
     int64_t day = (now + 28800) / DAY;
     if (day > g->day) {
         g->day = day;
@@ -305,6 +370,15 @@ bool advance(Game *g, int64_t now) {
     if (g->hatch && g->hatch <= now) {
         Pet baby = born(g, g->embryo, g->trait);
         memcpy(baby.parents, g->parents, sizeof baby.parents);
+        baby.genes=g->journal.egg;
+        g->journal.egg=0;
+        g->journal.newborn=baby.uid;
+        g->journal.book[baby.species].born++;
+        g->journal.total++;
+        log_event(g,g->hatch,HATCHED,baby.uid,baby.species);
+        record_hatch(g,&baby);
+        record_pet(g,&baby,g->hatch);
+        g->stamp=g->hatch;
         add(g, baby);
         age_pets(g, g->tank.count - 1, now - g->hatch);
         g->hatch = 0;
@@ -312,6 +386,7 @@ bool advance(Game *g, int64_t now) {
         changed = true;
     }
     g->legacy_grace=0;
+    if (gap>=3600) log_event(g,now,AWAY,(int)(gap/3600),0);
     g->stamp = now;
     return changed;
 }
@@ -380,8 +455,8 @@ bool swim(Game *g, Food *all, int ms, MotionInput motion) {
     Aquarium *a = &g->tank;
     bool changed = false;
     all->cooldown = clamp(all->cooldown - ms, 0, 3000);
-    bool busy[SPECIES] = {0};
-    int mouth_x[SPECIES],mouth_y[SPECIES];
+    bool busy[TANK_CAPACITY] = {0};
+    int mouth_x[TANK_CAPACITY],mouth_y[TANK_CAPACITY];
     bool mouths_ready=false;
     memset(all->jaw,0,sizeof all->jaw);
     memset(all->leveled,0,sizeof all->leveled);
@@ -458,7 +533,7 @@ bool swim(Game *g, Food *all, int ms, MotionInput motion) {
                 // when a neighbour's body centre is closer to the grain.
                 int u=mouth_x[i]-z->x,v=mouth_y[i]-z->y;
                 int reach=16+f->scale/12;
-                int cost=d+g->pet[i].full*60;
+                int cost=d+g->pet[i].full*60-(g->pet[i].trait==5?2400:0);
                 if (u*u+v*v<=reach*reach) cost-=100000;
                 if (cost<best) {
                     best=cost;
@@ -491,6 +566,38 @@ bool swim(Game *g, Food *all, int ms, MotionInput motion) {
             }
         }
     }
+    for (int i=0;i<a->count;i++) {
+        FishInstance *f=a->fish+i;
+        if (busy[i] || !f->pace || f->arc) continue;
+        Pet *p=g->pet+i;
+        int x=f->x/UNIT,y=f->y/UNIT;
+        int dx=all->pointer_x-x,dy=all->pointer_y-y;
+        int range=115+p->bond+(p->trait==3 || p->trait==7?95:0);
+        if (all->attention>0 && dx*dx+dy*dy<range*range) {
+            bool flee=all->gesture<0 || (p->trait==2 && p->bond<20);
+            if (!flee && ((all->gesture==2 && p->bond<40 && p->trait!=7) ||
+                (p->trait==4 && p->bond<60) || (all->gesture==0 && p->bond<20 && p->trait!=3))) continue;
+            f->tx=flee?x-2*dx:all->pointer_x;
+            f->ty=flee?y-2*dy:all->pointer_y;
+            if (!flee && p->bond==100 && all->gesture>0) {
+                f->tx+=sine_mdeg(f->clock%4000*90)/420;
+                f->ty+=sine_mdeg(f->clock%4000*90+90000)/630;
+            }
+            f->tx=clamp(f->tx,f->margin_x,TANK_W-f->margin_x);
+            f->ty=clamp(f->ty,f->margin_y,TANK_H-f->margin_y);
+            f->activity=flee || p->bond>=80?BURST:abs(dx)+abs(dy)<28?REST:CRUISE;
+            f->remaining=650;
+        } else if (a->count>1 && (f->clock+p->uid*907)%12000<(unsigned)ms && f->activity!=FORAGE) {
+            FishInstance *other=&a->fish[(i+1)%a->count];
+            if (!other->pace || p->trait==4) continue;
+            int lead=other->vx<0?46:-46;
+            f->tx=clamp(other->x/UNIT+lead,f->margin_x,TANK_W-f->margin_x);
+            f->ty=clamp(other->y/UNIT+(i%2?32:-32),f->margin_y,TANK_H-f->margin_y);
+            f->activity=p->trait==6?REST:p->trait==0?BURST:CRUISE;
+            f->remaining=2100;
+        }
+    }
+    if (all->attention>0) all->attention-=ms;
     aquarium_step(a, ms, motion);
     return changed;
 }

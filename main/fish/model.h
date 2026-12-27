@@ -18,6 +18,7 @@ typedef struct {
 typedef struct {
     uint16_t a, b, c;
 } Face;
+typedef struct { int8_t x,y,z; } Stretch;
 typedef struct {
     const Vertex *points;
     const Face *faces;
@@ -25,6 +26,9 @@ typedef struct {
     int vertices, triangles, opaque;
     int tail_rate, fin_rate, breath_rate; // millihertz
     enum { SWIM, JELLY, TURTLE, SEAHORSE, VEIL, HALFMOON, FAN_WING, GURNARD } motion;
+    int tail_root; // caudal fin attachment X, in sixteenths of a pixel
+    // Optional centreline offsets in model pixels, one per vertex.
+    const Stretch *stretch;
 } Fish;
 extern const Fish tank_models[SPECIES];
 extern const Fish models[SPECIES];

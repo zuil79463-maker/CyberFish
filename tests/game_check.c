@@ -2,6 +2,34 @@
 #include <string.h>
 #include "saves.h"
 #include "render/renderer.h"
+// Write the real pre-expansion slot layout for the migration cases.
+static void old_fixture(const Snapshot *source) {
+    const Game *g=&source->game;
+    OldSlots old={.tank={.count=g->tank.count,.camera=g->tank.camera,.random=g->tank.random}};
+    memcpy(old.tank.fish,g->tank.fish,sizeof old.tank.fish);
+    memcpy(old.pet,g->pet,sizeof old.pet);
+    unsigned v=source->version;
+    size_t end=v<5?offsetof(Game,incubation):v==5?offsetof(Game,meal):
+               v==6?offsetof(Game,journal):v==7?offsetof(Game,hatched):sizeof(Game);
+    unsigned char raw[sizeof(Game)-SLOT_DELTA];
+    memcpy(raw,&old,sizeof old);
+    memcpy(raw+sizeof old,(const unsigned char *)g+offsetof(Game,stored),end-offsetof(Game,stored));
+    size_t len=end-SLOT_DELTA;
+    uint32_t header[]={v,checksum(raw,len)};
+    FILE *file=_wfopen(primary,L"wb");
+    assert(file && fwrite(header,sizeof header,1,file)==1 && fwrite(raw,len,1,file)==1);
+    fclose(file);
+}
+static void v13_fixture(const Game *g) {
+    const size_t prefix=offsetof(Game,pet)+45*sizeof(Pet);
+    unsigned char raw[sizeof(Game)-15*sizeof(Pet)];
+    memcpy(raw,g,prefix);
+    memcpy(raw+prefix,&g->stored,sizeof raw-prefix);
+    uint32_t header[]={13,checksum(raw,sizeof raw)};
+    FILE *file=_wfopen(primary,L"wb");
+    assert(file && fwrite(header,sizeof header,1,file)==1 && fwrite(raw,sizeof raw,1,file)==1);
+    fclose(file);
+}
 static void band(int x, int y, int w, int h, const uint8_t *bytes) {
     assert(x >= 0 && y >= 0 && x + w <= WIDTH && y + h <= HEIGHT && bytes);
 }
@@ -142,10 +170,7 @@ static void check_life(void) {
     assert(write_save(&g) && read_save(primary,&saved) && saved.drops==2);
     Snapshot v5={.version=5,.game=g};
     v5.game.stock[2]=1;
-    v5.crc=checksum(&v5.game,offsetof(Game,meal));
-    FILE *prior=_wfopen(primary,L"wb");
-    assert(prior && fwrite(&v5,8+offsetof(Game,meal),1,prior)==1);
-    fclose(prior);
+    old_fixture(&v5);
     Game restored;
     assert(read_save(primary,&restored) && restored.drops==2 && restored.meal==2);
     assert(collect_drop(&saved,1) && !collect_drop(&saved,1) && saved.stock[2]==1);
@@ -198,7 +223,239 @@ static void check_rates(void) {
     }
     puts("PASS: gold rounding and growth, v4 progress, age 10 and higher-parent levels 15-30");
 }
+static void check_related_pairs(void) {
+    Game g;
+    for (int siblings=0;siblings<=1;siblings++) {
+        game_new(&g,1800000000);
+        assert(!buy(&g,0));
+        g.coins=100;
+        g.pet[0].age=g.pet[3].age=10*DAY;
+        g.pet[0].xp=g.pet[3].xp=2560;
+        if (siblings) g.pet[0].parents[0]=++g.serial;
+        g.pet[3].parents[1]=siblings?g.pet[0].parents[0]:g.pet[0].uid;
+        assert(breeding_error(&g,0,0) && !breeding_error(&g,3,0));
+        int64_t ready=g.stamp+DAY;
+        assert(!breed(&g,0,3) && g.coins==50);
+        assert(g.pet[0].cooldown==ready && g.pet[3].cooldown==ready);
+        assert(advance(&g,g.hatch) && g.tank.count==5);
+        assert(g.pet[4].parents[0]==g.pet[0].uid && g.pet[4].parents[1]==g.pet[3].uid);
+        advance(&g,ready-1);
+        assert(breeding_error(&g,0,3));
+        advance(&g,ready);
+        assert(!breeding_error(&g,0,3));
+    }
+    puts("PASS: parent-child and shared-parent pairs hatch with lineage and cooldown intact");
+}
+static void check_journal(void) {
+    Game g,other;
+    game_new(&g,1800000000);
+    assert(paths(L"build-host"));
+    Snapshot v8={.version=8,.game=g};
+    assert(!transfer(&v8.game,2));
+    v8.game.pet[0].genes=ACTIVE_GENES|(2<<6)|(3<<15)|(3<<9);
+    v8.game.journal.egg=(1<<6)|(2<<15)|5;
+    v8.game.hatched[0][FIN]=8;
+    v8.game.hatched[0][TAIL]=2;
+    v8.game.pet[2].genes=(2<<12)|(2<<9);
+    v8.game.journal.book[0].tails=15; // Obsolete data must not unlock tails.
+    v8.game.pet[0].cooldown=g.stamp+60*3600;
+    v8.game.pet[1].cooldown=g.stamp+48*3600;
+    v8.game.pet[2].cooldown=g.stamp+70*3600;
+    old_fixture(&v8);
+    assert(read_save(primary,&other) && !other.pet[1].cooldown);
+    assert(other.pet[0].genes==ACTIVE_GENES && other.journal.egg==5 && other.hatched[0][FIN]==8);
+    assert(other.journal.book[0].tails==11 && other.journal.book[2].tails==5);
+    assert(other.pet[2].genes==(2<<12) && other.tank.fish[0].growth==55);
+    assert(other.pet[0].cooldown==g.stamp+12*3600 && other.pet[2].cooldown==g.stamp+22*3600);
+    assert(write_save(&other) && read_save(primary,&other) && other.pet[0].cooldown==g.stamp+12*3600);
+    assert(other.journal.book[0].tails==11 && other.journal.book[2].tails==5);
+    puts("PASS: legacy growth and cooldown migration, active and stored tails, v14 reload");
+    Snapshot v11={.version=11,.game=g};
+    v11.game.pet[0].genes=5|(3<<18);
+    v11.game.pet[0].trait=3;
+    v11.game.tank.fish[0].pace=124;
+    v11.game.journal.egg=(2<<18)|(1<<12);
+    v11.game.journal.book[0].tails=15;
+    old_fixture(&v11);
+    assert(read_save(primary,&other));
+    assert(other.pet[0].genes==5 && other.pet[0].trait==3 && other.tank.fish[0].pace==110);
+    assert(other.journal.egg==(1<<12) && other.journal.book[0].tails==15);
+    for (int trait=0;trait<TRAITS;trait++) {
+        other.pet[0].trait=trait;
+        other.pet[0].genes=0;
+        refresh_pet(&other,0);
+        int pace=other.tank.fish[0].pace;
+        other.pet[0].genes=ACTIVE_GENES;
+        refresh_pet(&other,0);
+        assert(other.tank.fish[0].pace==pace);
+    }
+    puts("PASS: v11 personality pace migration and appearance-independent speed for all traits");
+    g.stock[2]=12;
+    g.meal=2;
+    Snapshot v6={.version=6,.game=g};
+    v6.game.pet[0].genes=0xdeadbeef; // Unspecified padding in older files.
+    old_fixture(&v6);
+    assert(read_save(primary,&other) && other.meal==2 && other.stock[2]==12);
+    assert(!other.pet[0].genes && other.journal.book[0].colors==1 && !other.journal.book[0].first);
+    assert(!transfer(&g,2));
+    g.pet[1].health=1;
+    refresh_pet(&g,1);
+    other=g;
+    int rate=income(&g.pet[0]);
+    advance(&g,g.stamp+3600);
+    assert(g.journal.bank==rate*3600LL);
+    advance(&g,g.stamp+DAY-3600);
+    for (int i=0;i<96;i++) advance(&other,other.stamp+900);
+    assert(g.journal.bank==other.journal.bank && g.journal.bank>BANK_UNIT);
+    int before=g.coins,amount=claim(&g);
+    assert(amount>0 && g.coins==before+amount && !claim(&g));
+    assert(write_save(&g) && read_save(primary,&other) && other.journal.bank==g.journal.bank);
+    g.journal.bank=(int64_t)BANK_LIMIT*BANK_UNIT-1;
+    advance(&g,g.stamp+60);
+    assert(claim(&g)==BANK_LIMIT);
+    game_new(&g,1800000000);
+    assert(!buy(&g,0));
+    g.coins=100;
+    g.pet[0].age=g.pet[3].age=10*DAY;
+    g.pet[0].xp=g.pet[3].xp=2560;
+    g.pet[0].genes=g.pet[3].genes=2|(3<<3)|(3<<12);
+    assert(!breed(&g,0,3));
+    uint32_t egg=g.journal.egg;
+    Snapshot prior={.version=7,.game=g};
+    prior.game.journal.book[0].colors|=1u<<6;
+    old_fixture(&prior);
+    assert(read_save(primary,&other) && other.journal.egg==egg);
+    assert((other.hatched[0][BODY]&(1u<<6)) && !other.hatched[1][BODY]);
+    assert(write_save(&g) && read_save(primary,&other));
+    advance(&other,other.hatch);
+    assert(other.pet[4].genes==egg && other.journal.newborn==other.pet[4].uid);
+    assert(other.journal.total==1 && other.journal.book[0].born==1);
+    assert(other.journal.book[0].colors&(1u<<gene(egg,BODY)));
+    assert(write_save(&other) && read_save(primary,&g));
+    assert(!memcmp(g.hatched,other.hatched,sizeof g.hatched));
+    assert(g.hatched[0][FIN]&(1u<<gene(g.pet[4].genes,FIN)));
+    advance(&other,other.stamp+20*DAY);
+    assert(other.journal.memories==5 && !other.tank.count);
+    while (other.drops) assert(collect_drop(&other,0));
+    assert(write_save(&other) && read_save(primary,&g) && species_unlocked(&g,0));
+    assert(g.journal.memories==5 && g.journal.past[0].parents[0]==1);
+    game_new(&g,1800000000);
+    assert(!buy(&g,0));
+    g.pet[0].age=g.pet[3].age=10*DAY;
+    g.pet[0].xp=g.pet[3].xp=2560;
+    g.coins=5000;
+    const int rates[]={100,400,300,600};
+    for (int scenario=0;scenario<4;scenario++) {
+        Game pair=g;
+        if (scenario&1) pair.pet[3].xp=50000;
+        if (scenario&2) pair.pet[0].age=pair.pet[3].age=50*DAY;
+        if (scenario==3) {
+            pair.pet[0].genes=pair.pet[3].genes=ACTIVE_GENES;
+            memset(pair.hatched[0],255,2);
+        }
+        int rate=triple_per_mille(pair.pet,pair.pet+3);
+        assert(rate==rates[scenario] && rate==triple_per_mille(pair.pet+3,pair.pet));
+        int counts[4]={0};
+        for (int i=0;i<10000;i++) {
+            other=pair;
+            assert(!breed(&other,0,3));
+            advance(&other,other.hatch);
+            uint32_t dna=other.pet[4].genes;
+            int body=!!gene(dna,BODY),fin=!!gene(dna,FIN),tail=!!gene(dna,TAIL);
+            counts[body+fin+tail]++;
+            assert(scenario==3 || body || fin);
+        }
+        assert(!counts[0] && abs(counts[2]-3000)<200 && abs(counts[3]-rate*10)<200);
+        printf("PASS: triple target %d/1000, 10000 hatches: one=%d two=%d three=%d\n",
+               rate,counts[1],counts[2],counts[3]);
+    }
+    for (int round=0;round<40;round++) {
+        other=g;
+        assert(!breed(&other,0,3));
+        assert(!memcmp(g.hatched,other.hatched,sizeof g.hatched));
+        advance(&other,other.hatch);
+        bool need=false,fresh=false;
+        for (int i=BODY;i<=FIN;i++) {
+            unsigned mask=254u;
+            unsigned missing=mask&~g.hatched[0][i];
+            need|=missing!=0;
+            fresh|=(other.hatched[0][i]&missing)!=0;
+        }
+        if (need) assert(fresh);
+        assert(!(other.pet[4].genes&~ACTIVE_GENES));
+        assert(other.tank.fish[4].growth==55);
+        assert(other.journal.book[0].tails&(1u<<gene(other.pet[4].genes,TAIL)));
+        memcpy(g.hatched,other.hatched,sizeof g.hatched);
+    }
+    for (int i=BODY;i<=FIN;i++) {
+        unsigned mask=254u;
+        assert((g.hatched[0][i]&mask)==mask && !g.hatched[1][i]);
+    }
+    for (int i=BODY;i<=FIN;i++) {
+        g.hatched[0][i]=254u&~(1u<<5);
+        other=g;
+        assert(!breed(&other,0,3) && gene(other.journal.egg,i)==5);
+        g.hatched[0][i]=254u;
+    }
+    puts("PASS: 40 hatches, species isolation, last missing body or fin color guaranteed");
+    puts("PASS: v6 padding migration, split income, collection cap, saved embryo, permanent discoveries and memories");
+}
+static void check_fusion(void) {
+    Game g;
+    game_new(&g,1800000000);
+    g.coins=9999;
+    assert(!buy(&g,0) && !buy(&g,0));
+    const int slots[]={0,3,4};
+    g.pet[0].genes=5|(7<<3);
+    g.pet[3].genes=1|(2<<3);
+    g.pet[4].genes=3<<12;
+    assert(fuse_pets(&g,(int[]){0,3,-1}));
+    assert(fuse_pets(&g,(int[]){0,3,3}));
+    assert(fuse_pets(&g,(int[]){0,3,1}));
+    assert(g.coins==9799 && g.tank.count==5);
+    g.coins=99;
+    assert(fuse_pets(&g,slots) && g.coins==99);
+    g.coins=100;
+    assert(!fuse_pets(&g,slots) && g.coins==0 && g.tank.count==6);
+    assert(g.pet[5].genes==(5|(2<<3)|(3<<12)) && g.pet[5].species==0 && level(g.pet+5)==1);
+    assert(g.pet[0].genes==(5|(7<<3)) && g.pet[3].genes==(1|(2<<3)) && g.pet[4].genes==(3<<12));
+    Game box=g;
+    assert(!transfer(&box,4) && !transfer(&box,3) && !transfer(&box,0));
+    assert(box.stored==3 && box.tank.count==3);
+    box.coins=100;
+    assert(fuse_pets(&box,(int[]){3,4,6}) && box.coins==100);
+    Pet donors[3];
+    memcpy(donors,box.pet+3,sizeof donors);
+    assert(!fuse_pets(&box,(int[]){3,4,5}));
+    assert(box.coins==0 && box.stored==3 && box.tank.count==4);
+    assert(box.pet[3].genes==(5|(2<<3)|(3<<12)) && !memcmp(donors,box.pet+4,sizeof donors));
+    assert(game_valid(&box));
+    g.coins=9999;
+    while (g.tank.count<TANK_CAPACITY-1) assert(!buy(&g,0));
+    g.hatch=g.stamp+100;
+    int coins=g.coins;
+    assert(fuse_pets(&g,slots) && g.coins==coins);
+    g.hatch=0;
+    assert(!fuse_pets(&g,slots) && fuse_pets(&g,slots) && g.coins==coins-100);
+}
+static void check_sale(void) {
+    Game g;
+    game_new(&g,1800000000);
+    assert(!transfer(&g,2));
+    uint32_t active=g.pet[0].uid,other=g.pet[1].uid,stored=g.pet[2].uid;
+    g.journal.newborn=active;
+    int x=g.tank.fish[1].x;
+    assert(!sell_pet(&g,active) && g.coins==150 && !g.journal.newborn);
+    assert(g.tank.count==1 && g.stored==1 && g.pet[0].uid==other && g.tank.fish[0].x==x);
+    assert(sell_pet(&g,active) && g.coins==150 && !g.drops && species_unlocked(&g,0));
+    assert(!buy(&g,0) && g.pet[2].uid==stored);
+    assert(!sell_pet(&g,stored) && !g.stored && g.coins==100 && g.tank.count==2);
+    assert(!sell_pet(&g,other) && !sell_pet(&g,g.pet[0].uid) && !g.tank.count);
+    assert(!buy(&g,1) && g.tank.count==1 && g.coins==100);
+}
 int main(void) {
+    check_sale();
+    check_fusion();
     Game legacy;
     FILE *fixture=fopen("build-host/legacy-check.dat","rb");
     if (fixture) {
@@ -206,6 +463,8 @@ int main(void) {
         assert(read_save(L"build-host/legacy-check.dat",&legacy) && legacy.legacy_grace);
     }
     check_life();
+    check_related_pairs();
+    check_journal();
     check_rates();
     check_progress_and_drift();
     check_bite();
@@ -258,10 +517,7 @@ int main(void) {
         assert(!transfer(&old.game, 4));
         old.game.pet[0].xp = version==2 ? 40 : version==3 ? 35 : 33;
         old.game.pet[4].xp = version==2 ? 20971500 : version==3 ? 134456 : 12627;
-        old.crc = checksum(&old.game, LEGACY_SIZE);
-        FILE *fixture = _wfopen(primary, L"wb");
-        assert(fixture && fwrite(&old,8+LEGACY_SIZE,1,fixture)==1);
-        fclose(fixture);
+        old_fixture(&old);
         Game loaded;
         assert(read_save(primary,&loaded));
         assert(loaded.pet[0].xp == 33 && level(loaded.pet+4) == 21);
@@ -271,7 +527,7 @@ int main(void) {
         assert(write_save(&loaded) && read_save(primary,&loaded));
         assert(loaded.pet[0].xp == 33 && loaded.pet[4].xp == 12627);
     }
-    puts("PASS: v1/v2/v3/v4 XP migration, stored pets and v6 reload");
+    puts("PASS: v1/v2/v3/v4 XP migration, stored pets and v14 reload");
     g.pet[1].xp = 134583LL;
     assert(write_save(&g));
     int coins = g.coins;
@@ -285,15 +541,46 @@ int main(void) {
     assert(write_save(&g));
     game_new(&g, start);
     g.coins = 10000;
-    for (int i = 0; i < BOX; i++) {
+    for (int i = 0; i < OLD_BOX; i++) {
         assert(!buy(&g, i % SPECIES));
         assert(!transfer(&g, 3));
     }
-    assert(g.stored == 15 && transfer(&g, 1));
+    assert(g.stored == OLD_BOX);
     uint32_t uid = g.pet[0].uid;
     assert(swap_pet(&g, 0, 14) && g.pet[g.tank.count + 14].uid == uid && game_valid(&g));
-    while (g.tank.count < SPECIES)
-        assert(!buy(&g, 0));
+    while (g.tank.count < OLD_TANK) assert(!buy(&g,0));
+    Snapshot v12={.version=12,.game=g};
+    old_fixture(&v12);
+    Game loaded12;
+    assert(read_save(primary,&loaded12) && loaded12.tank.count==13 && loaded12.stored==15);
+    assert(!memcmp(g.pet,loaded12.pet,OLD_PETS*sizeof(Pet)));
+    assert(loaded12.tank.random==g.tank.random);
+    g=loaded12;
+    while (g.tank.count < TANK_CAPACITY-1) assert(!buy(&g,0));
+    int a=TANK_CAPACITY-3,b=a+1;
+    g.pet[a].age=g.pet[b].age=10*DAY;
+    g.pet[a].xp=g.pet[b].xp=2560;
+    assert(!breed(&g,a,b) && buy(&g,0) && transfer(&g,g.tank.count));
+    v13_fixture(&g);
+    Game from13;
+    assert(read_save(primary,&from13) && from13.stored==15 && from13.hatch==g.hatch);
+    assert(!memcmp(from13.pet,g.pet,45*sizeof(Pet)));
+    assert(!memcmp(&from13.stored,&g.stored,sizeof(Game)-offsetof(Game,stored)));
+    g=from13;
+    assert(write_save(&g) && read_save(primary,&g) && g.hatch);
+    advance(&g,g.hatch);
+    assert(g.tank.count==30 && g.stored==15 && g.pet[29].parents[0]==g.pet[a].uid);
+    assert(write_save(&g) && read_save(primary,&g) && g.pet[44].uid==uid);
+    assert(swap_pet(&g,29,14) && g.pet[29].uid==uid);
+    while (g.stored<BOX) {
+        assert(!transfer(&g,1));
+        assert(!buy(&g,0));
+    }
+    assert(g.stored==30 && g.tank.count==30 && transfer(&g,0));
+    uint32_t last=g.pet[59].uid;
+    assert(write_save(&g) && read_save(primary,&g) && g.stored==30 && g.pet[59].uid==last);
+    assert(swap_pet(&g,29,29) && g.pet[29].uid==last && game_valid(&g));
+    puts("PASS: v12 and v13 import, 29 + egg, 30 active + 30 stored, reload and swap");
     assert(buy(&g, 1) && game_valid(&g));
     for (int k = 0; k < SPECIES; k++) {
         int types[SPECIES];
@@ -310,8 +597,8 @@ int main(void) {
     game_new(&g, start);
     g.coins = 9999;
     g.stock[0]=480;
-    for (int i = 3; i < SPECIES; i++)
-        assert(!buy(&g, i));
+    for (int i = 3; i < TANK_CAPACITY; i++)
+        assert(!buy(&g, i%SPECIES));
     food = (Food){0};
     for (int t = 0; t < 144000; t++) {
         if (t % 20 == 0)
@@ -324,7 +611,7 @@ int main(void) {
             render_aquarium(&g.tank, band);
         }
     }
-    puts("PASS: 2 simulated hours with 13 pets, feeding and periodic render");
+    puts("PASS: 2 simulated hours with 30 pets, feeding and periodic render");
     puts("PASS: feeding, purchases, storage, 14/15, offline hatch, backup recovery, 13 "
          "same-species schools");
     return 0;

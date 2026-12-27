@@ -12,7 +12,9 @@
 
 // All geometry and lighting are fixed point. Screen coordinates use four fractional bits.
 typedef struct {
-    int16_t x, y, z, light;
+    int16_t x, y;
+    uint16_t z;
+    int16_t light;
     uint8_t u, v;
 } Point;
 typedef struct {
@@ -20,15 +22,16 @@ typedef struct {
 } Range;
 enum { BANDS = (HEIGHT + BAND - 1) / BAND };
 #ifdef _WIN32
-enum { POOL_VERTICES=SPECIES*MAX_VERTICES, POOL_FACES=SPECIES*MAX_FACES, BUFFER_SCALE=4 };
+enum { POOL_VERTICES=TANK_CAPACITY*MAX_VERTICES, POOL_FACES=TANK_CAPACITY*MAX_FACES, BUFFER_SCALE=4 };
 #else
-enum { POOL_VERTICES=SPECIES*450, POOL_FACES=SPECIES*850, BUFFER_SCALE=1 };
+enum { POOL_VERTICES=TANK_CAPACITY*450, POOL_FACES=TANK_CAPACITY*850, BUFFER_SCALE=1 };
 #endif
 static Point points[POOL_VERTICES];
 static uint32_t bands[POOL_FACES];
 
 static DMA_ATTR uint8_t buffers[2][BAND_BYTES*BUFFER_SCALE];
-static int16_t depth[WIDTH * BAND*BUFFER_SCALE];
+_Static_assert(TANK_CAPACITY*2048<=65536,"depth range per swimmer");
+static uint16_t depth[WIDTH * BAND*BUFFER_SCALE];
 static unsigned frame_buffer;
 
 static inline int min(int a, int b) { return a < b ? a : b; }
@@ -45,7 +48,7 @@ typedef struct {
     int angle, brightness, cx, cy, scale, pitch, depth_base, vertex, face;
     int bend, lead, trail, effort, jaw, species;
     bool swimming;
-    uint32_t time, visible, clock;
+    uint32_t time, visible, clock, dna;
 } Draw;
 // Integrate rotated 16-pixel spine segments once per turning animal. The
 // cross-sections follow the tangent, preserving length and body thickness.
@@ -90,6 +93,7 @@ static void project(const Draw *draw) {
     int angle = draw->angle, brightness = draw->brightness;
     uint32_t ms = draw->time;
     int sy = sine_mdeg(angle), cy = sine_mdeg(angle + 90000);
+    int length_pct=(int[]){0,20,-20,40}[(draw->dna>>12)&3];
     int wave = phase(ms, fish->tail_rate), flap = phase(ms, fish->fin_rate);
     uint32_t clock = draw->scale == UNIT ? ms : draw->clock;
     int breathe = sn(phase(clock, fish->breath_rate)), float_t = phase(clock, 210);
@@ -123,6 +127,17 @@ static void project(const Draw *draw) {
     for (int i = 0; i < fish->vertices; i++) {
         const Vertex *v = fish->points + i;
         int x = v->x, y = v->y, z = v->z, side = z < 0 ? -1 : 1;
+        // Scale only the caudal fan around its attachment, before bending
+        // the spine. The root rings remain embedded at every tail length.
+        if (length_pct && fish->tail_root && v->u>=64 && v->u<128 &&
+            v->v>=FIN_ROW && v->v<EYE_ROW)
+            x+=(x-fish->tail_root)*length_pct/100;
+        if (length_pct && fish->stretch) {
+            const Stretch *s=fish->stretch+i;
+            x+=s->x*16*length_pct/100;
+            y+=s->y*16*length_pct/100;
+            z+=s->z*16*length_pct/100;
+        }
         if (draw->jaw) {
             // Extend the snout and separate the two lips, tapering behind the jaw.
             int k=draw->species, open=draw->jaw;
@@ -142,6 +157,8 @@ static void project(const Draw *draw) {
         int nx = v->nx, ny = v->ny, nz = v->nz;
         switch (fish->motion) {
         case JELLY: {
+            // Tentacles start at y=-30 px. Keep the bell and the root rings fixed.
+            if (v->gill && v->flap) y+=(y+30*16)*length_pct/100;
             int pulse = sn(wave);
             x += x * pulse >> 17;
             z += z * pulse >> 17;
@@ -268,6 +285,9 @@ static void project(const Draw *draw) {
         Point *p = &points[draw->vertex + i];
         p->x = draw->cx + ((((px * scale) >> 14) * draw->scale) >> 8);
         p->y = draw->cy + (((bob + ((y * scale) >> 14)) * draw->scale) >> 8);
+        // Leave room below the bell for the longest arms in the 320px preview.
+        if (fish->motion==JELLY && draw->scale==UNIT && !draw->swimming && length_pct>0)
+            p->y-=length_pct*8;
         p->z = draw->depth_base + pz;
         if (draw->scale == UNIT)
             p->x -= swim;
@@ -336,8 +356,51 @@ static inline unsigned sample_texture(const uint16_t *tex,int u,int v) {
     return mix_rgb(a,b,fy);
 }
 #endif
+// Separate texture contrast from pigment. A saturated blue scale can be
+// bright even though its green-weighted luminance is relatively low.
+typedef struct { unsigned gain, highlight; } Shade;
+static inline Shade pigment_shade(unsigned r,unsigned g,unsigned b) {
+    unsigned peak=max(r,max(g,b));
+    unsigned value=min(255,(int)((r+2*g+b+4*peak+4)>>3));
+    unsigned mid=min(192,(int)value);
+    unsigned gain=(mid*(768-mid)+216)/432;
+    // Ease toward neutral only at highlights, retaining dark pattern edges.
+    unsigned high=max(0,(int)value-144);
+    unsigned highlight=(high*high+32)/64;
+    return (Shade){(gain*(256-highlight)+128)>>8,highlight};
+}
+// Identify pale bands in the unlit atlas, not in the moving shadow.
+enum PigmentPattern { PLAIN_PIGMENT, PALE_BANDS, LION, ZEBRA };
+static inline enum PigmentPattern pattern_for(const Fish *model) {
+    if (model->texture==models[5].texture) return ZEBRA;
+    if (model->texture==models[11].texture) return LION;
+    if (model->texture==models[1].texture || model->texture==models[12].texture) return PALE_BANDS;
+    return PLAIN_PIGMENT;
+}
+static inline unsigned pigment_mask(unsigned tex,enum PigmentPattern pattern) {
+    int r=tex>>16,g=(tex>>8)&255,b=tex&255;
+    int low=min(r,min(g,b));
+    if (pattern==LION) return min(256,max(0,(145-g)*4));
+    if (pattern==ZEBRA) return min(256,max(0,(142-low)*4));
+    if (pattern==PALE_BANDS) return min(256,max(0,(167-low)*4));
+    // Preserve neutral whites without treating luminous coloured fins as white.
+    int spread=max(r,max(g,b))-low;
+    return min(256,max(0,(212-low)*6)+max(0,spread-20)*9);
+}
+static inline unsigned tinted(unsigned base,Shade shade,unsigned tone,unsigned shift) {
+    if (!tone) return min(255u,base);
+    // Round once so a fully saturated channel never wraps at 256.
+    return (((tone>>shift)&255)*shade.gain+255*shade.highlight+128)>>8;
+}
+static inline unsigned gradient_channel(unsigned base,Shade shade,unsigned body,unsigned tip,
+                                        unsigned shift,unsigned weight) {
+    unsigned a=tinted(base,shade,body,shift);
+    if (!weight) return a;
+    unsigned b=tinted(base,shade,tip,shift);
+    return (a*(256-weight)+b*weight+128)>>8;
+}
 static inline void span(Edge a, Edge b, int row, int lo, int hi, const Fish *model, uint8_t *rgb,
-                        bool fin) {
+                        bool fin,uint32_t dna) {
     if (a.x > b.x) {
         Edge swap = a;
         a = b;
@@ -354,7 +417,8 @@ static inline void span(Edge a, Edge b, int row, int lo, int hi, const Fish *mod
     int z = a.z + ((offset * dz) >> 4), l = a.l + ((offset * dl) >> 4);
     int index = row * (hi - lo) + start - lo;
     uint8_t *dst = rgb + index * 3;
-    int16_t *d = depth + index;
+    uint16_t *d = depth + index;
+    enum PigmentPattern pattern=(dna&63u)?pattern_for(model):PLAIN_PIGMENT;
     for (int x = start; x < end; x++, u += du, v += dv, z += dz, l += dl, dst += 3, d++) {
         if ((z >> 8) <= *d)
             continue;
@@ -371,6 +435,48 @@ static inline void span(Edge a, Edge b, int row, int lo, int hi, const Fish *mod
         unsigned light = l >> 8;
         unsigned r = ((c >> 16) & 255) * light >> 8, g = ((c >> 8) & 255) * light >> 8,
                  blue = (c & 255) * light >> 8;
+        if ((dna&63u) && (v>>16)<EYE_ROW) {
+            static const unsigned palette[]={0,0x56deff,0xff8877,0xffd358,0x8af2ae,0xbb91ff,0xff93ce,0xe0eeff};
+            unsigned body=palette[dna&7],tip=palette[(dna>>3)&7],weight=0;
+            bool tentacle=model->motion==JELLY && (v>>16)>96;
+            // Turtle skin spans V=81..125. The head ends at U=74,
+            // paddles run from 126 to 196 and the tail from 200 to 250.
+            bool paddle=model->motion==TURTLE && (v>>16)>=81 && (u>>16)>=126;
+            if (body!=tip && paddle) {
+                int start=(u>>16)>=200?200:126;
+                int width=start==200?15:21;
+                unsigned t=(unsigned)max(0,min(256,(u-32768-(start<<16))/(width*256)));
+                weight=(t*t*(768-2*t)+32768)>>16;
+            } else if (body!=tip && tentacle) {
+                // U spans 0..240 on every arm. Blend only at the first 15%.
+                enum { ROOT_BLEND=36 };
+                unsigned t=(unsigned)max(0,min(256,(u-32768)/(ROOT_BLEND*256)));
+                weight=(t*t*(768-2*t)+32768)>>16;
+            } else if (body!=tip && (v>>16)>=FIN_ROW) {
+                // Fin UV runs from root to tip. Undo nearest-texel bias, then
+                // smoothstep in Q8 so a rotating or flexing fin keeps its color.
+                int reach=v-32768-(FIN_ROW<<16);
+                unsigned t=(unsigned)max(0,min(256,reach/(63*256)));
+                weight=(t*t*(768-2*t)+32768)>>16;
+            }
+            // Bright jelly fibers are translucent tissue, not white markings.
+            unsigned mask=tentacle?256:pigment_mask(c,pattern);
+            if (mask) {
+                Shade shade=pigment_shade(r,g,blue);
+                if (pattern==ZEBRA || pattern==LION) {
+                    // Dark bands carry the new pigment. Relight them with the
+                    // original surface lighting, including the fin translucency.
+                    int peak=max(c>>16,max((c>>8)&255,c&255));
+                    int reflectance=pattern==ZEBRA?min(246,144+peak):min(248,95+peak*3/4);
+                    shade.gain=min(256,(reflectance*(int)light+128)>>8);
+                    shade.highlight=0;
+                }
+                unsigned inv=256-mask;
+                r=(r*inv+mask*gradient_channel(r,shade,body,tip,16,weight)+128)>>8;
+                g=(g*inv+mask*gradient_channel(g,shade,body,tip,8,weight)+128)>>8;
+                blue=(blue*inv+mask*gradient_channel(blue,shade,body,tip,0,weight)+128)>>8;
+            }
+        }
         if (fin) {
             unsigned alpha = model->motion == JELLY ? 177 : ((u >> 16) / 64 == 2 ? 207 : 235);
             if (model->motion == HALFMOON)
@@ -386,7 +492,7 @@ static inline void span(Edge a, Edge b, int row, int lo, int hi, const Fish *mod
     }
 }
 static void triangle(const Point *a, const Point *b, const Point *c, int top, int bottom, Range box,
-                     const Fish *model, uint8_t *rgb, bool fin) {
+                     const Fish *model, uint8_t *rgb, bool fin,uint32_t dna) {
     const Point *tmp;
     if (a->y > b->y) {
         tmp = a;
@@ -408,7 +514,7 @@ static void triangle(const Point *a, const Point *b, const Point *c, int top, in
         int sample = y * 16 + 8;
         Edge left = intersect(a, c, sample);
         Edge right = sample < b->y ? intersect(a, b, sample) : intersect(b, c, sample);
-        span(left, right, y - top, box.left, box.right, model, rgb, fin);
+        span(left, right, y - top, box.left, box.right, model, rgb, fin,dna);
     }
 }
 // Each bit is a 16-pixel column in one 12-line DMA band.
@@ -495,7 +601,7 @@ static void scene(Draw *list, int count, bool tank, int pixels, WriteBand write)
                         continue;
                     const Face *f = m->faces + i;
                     triangle(base + f->a, base + f->b, base + f->c, top, top + h, box, m, rgb,
-                             i >= m->opaque);
+                             i >= m->opaque,d->dna);
                 }
             }
             write(box.left, top, w, h, rgb);
@@ -507,8 +613,8 @@ static void scene(Draw *list, int count, bool tank, int pixels, WriteBand write)
 void render_aquarium(const Aquarium *tank, WriteBand write) {
     render_feeding(tank,NULL,write);
 }
-static void render_tank(const Aquarium *tank,const int *jaw,int pixels,WriteBand write) {
-    Draw list[SPECIES];
+static void render_tank(const Aquarium *tank,const int *jaw,int pixels,const uint32_t *dna,WriteBand write) {
+    Draw list[TANK_CAPACITY];
     int count = 0;
     for (int i = 0; i < tank->count; i++) {
         const FishInstance *f = tank->fish + i;
@@ -525,7 +631,7 @@ static void render_tank(const Aquarium *tank,const int *jaw,int pixels,WriteBand
         if (open && f->species!=3)
             x-=3*open*f->scale/4096*sine_mdeg(f->yaw+90000)/16384;
         list[n] = (Draw){.fish = (pixels==2 ? models : tank_models) + f->species,
-                         .species = f->species, .jaw = open,
+                         .species = f->species, .jaw = open, .dna=dna?dna[i]:0,
                          .cx = x,
                          .cy = y,
                          .time = f->animation,
@@ -546,17 +652,23 @@ static void render_tank(const Aquarium *tank,const int *jaw,int pixels,WriteBand
     scene(list,count,true,pixels,write);
 }
 void render_feeding(const Aquarium *tank,const int *jaw,WriteBand write) {
-    render_tank(tank,jaw,1,write);
+    render_tank(tank,jaw,1,NULL,write);
 }
 #ifdef _WIN32
 void render_desktop(const Aquarium *tank,const int *jaw,WriteBand write) {
-    render_tank(tank,jaw,2,write);
+    render_tank(tank,jaw,2,NULL,write);
+}
+void tank_variants(const Aquarium *tank,const int *jaw,const uint32_t *dna,WriteBand write) {
+    render_tank(tank,jaw,2,dna,write);
 }
 #endif
 
 // Use the detailed showcase mesh with the aquarium spine and fin animation.
 void render_swimmer(const FishInstance *pose, WriteBand write) {
-    Draw one = {.fish = models + pose->species, .swimming = true,
+    swim_variant(pose,0,write);
+}
+void swim_variant(const FishInstance *pose,uint32_t dna,WriteBand write) {
+    Draw one = {.dna=dna,.fish = models + pose->species, .swimming = true,
                 .angle = pose->yaw, .time = pose->animation, .clock = pose->clock,
                 .bend = pose->bend, .lead = pose->lead, .trail = pose->trail,
                 .effort = pose->effort, .pitch = pose->pitch,
@@ -566,9 +678,12 @@ void render_swimmer(const FishInstance *pose, WriteBand write) {
 }
 
 void render_fish(int species, int angle, uint32_t ms, int brightness, WriteBand write) {
+    render_variant(species,angle,ms,brightness,0,write);
+}
+void render_variant(int species,int angle,uint32_t ms,int brightness,uint32_t dna,WriteBand write) {
     assert(species >= 0 && species < SPECIES);
     const uint8_t *entry = catalog + offsets[species];
-    Draw one = {.fish = models + species,
+    Draw one = {.dna=dna,.fish = models + species,
                 .angle = angle,
                 .time = ms,
                 .brightness = brightness,

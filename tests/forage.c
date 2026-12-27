@@ -8,10 +8,10 @@ static void school(int trials) {
     for (int n=0;n<trials;n++) {
         Game g;
         game_new(&g,1800000000);
-        g.coins=2000;
+        g.coins=1000+(TANK_CAPACITY-STARTERS)*PRICE;
         srand(n+123);
-        for (int i=3;i<SPECIES;i++) assert(!buy(&g,i));
-        for (int i=0;i<SPECIES;i++) {
+        for (int i=3;i<TANK_CAPACITY;i++) assert(!buy(&g,i%SPECIES));
+        for (int i=0;i<TANK_CAPACITY;i++) {
             g.pet[i].age=10*DAY;
             g.pet[i].full=80;
             refresh_pet(&g,i);
@@ -22,11 +22,11 @@ static void school(int trials) {
         for (int t=0;t<20000 && food.batch[0].active;t+=16) {
             Aquarium last=g.tank;
             swim(&g,&food,16,(MotionInput){0});
-            for (int j=0;j<SPECIES;j++)
+            for (int j=0;j<TANK_CAPACITY;j++)
                 if (!last.fish[j].arc && g.tank.fish[j].arc) turns++;
         }
         int fed=0;
-        for (int i=0;i<SPECIES;i++) {
+        for (int i=0;i<TANK_CAPACITY;i++) {
             assert(g.pet[i].xp==0 || g.pet[i].xp==5);
             fed+=g.pet[i].xp==5;
         }

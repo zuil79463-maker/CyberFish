@@ -157,7 +157,7 @@ void aquarium_init(Aquarium *a, uint32_t seed) {
     aquarium_stock(a, seed, NULL, SPECIES);
 }
 bool aquarium_stock(Aquarium *a, uint32_t seed, const int *species, int count) {
-    if (count < 1 || count > SPECIES)
+    if (count < 1 || count > TANK_CAPACITY)
         return false;
     for (int j = 0; species && j < count; j++)
         if ((unsigned)species[j] >= SPECIES)
@@ -169,12 +169,19 @@ bool aquarium_stock(Aquarium *a, uint32_t seed, const int *species, int count) {
         {215, 356}, {620, 125}, {319, 415}, {789, 520}, {880, 338}, {481, 111}};
     for (int slot = 0; slot < a->count; slot++) {
         FishInstance *f = a->fish + slot;
-        int i = f->species = species ? species[slot] : slot;
+        int i = f->species = species ? species[slot] : slot%SPECIES;
         f->uid = slot + 1;
         f->growth = f->pace = 100;
         f->radius = habits[i].size * 7 / 10 + 5;
-        f->x = start[slot][0] * UNIT;
-        f->y = start[slot][1] * UNIT;
+        if (slot<SPECIES) {
+            f->x = start[slot][0] * UNIT;
+            f->y = start[slot][1] * UNIT;
+        } else {
+            // Stagger additional arrivals across the tank.
+            int j=slot-SPECIES;
+            f->x=(105+(j*277)%750)*UNIT;
+            f->y=(95+(j*163)%450)*UNIT;
+        }
         f->z = rnd(a, 256) * UNIT;
         f->animation = rnd(a, 60000);
         f->clock = f->animation;

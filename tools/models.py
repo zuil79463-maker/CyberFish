@@ -425,9 +425,11 @@ def atlas(k):
     for j in range(64):
         yield [eye(k,i/31.5-1,j/31.5-1) for i in range(64)]+[0]*192
 
-def mesh(k,small=False):
+def mesh(k,small=False,stretch=None):
     verts,faces=[],[]
-    def point(x,y,z,normal,u,v,flap=0,gill=0):
+    def point(x,y,z,normal,u,v,flap=0,gill=0,offset=(0,0,0)):
+        if stretch is not None:
+            stretch.append(tuple(round(d) for d in offset))
         length=sqrt(sum(a*a for a in normal)) or 1
         bend=sat((x+56)/176)**1.55 if k==6 else sat((x+33)/(158-10*k))**2
         if k in (7,11) and flap: bend=0
@@ -725,6 +727,12 @@ def special(k,verts,faces,point,quad,small):
             row=[]
             # Duplicate the bell seam so UVs never sweep across the whole atlas.
             seam=k==3 and part==0
+            # Translate each cross-section as a unit, preserving its thickness.
+            offset=(0,0,0)
+            if part==4:
+                offset=(x-path[0][0],y-path[0][1],0)
+            elif k==9 and part==0 and i>=24:
+                offset=(x-path[24][0],y-path[24][1],0)
             for j in range(n+int(seam)):
                 angle=2*pi*j/n
                 u,v=cos(angle),sin(angle)
@@ -737,13 +745,14 @@ def special(k,verts,faces,point,quad,small):
                 if k==8 and part==0:
                     uv=(128+x,39+39*u)
                     ny*=1 if u>0 else .42
+                if part==4: uv=(200+50*t,103+21*u)
                 if part==2: uv=(2+60*t,224-30*u)
                 normal_x=nx
                 if k==8 and part==0:
                     # Include the fore/aft slope without shifting the shell vertices.
                     normal_x=-((b[3]-a[3])*ny*ny+(b[4]-a[4])*v*v*.56)/length
                 row.append(point(x+r*nx,y+r*ny,z+w*v,(normal_x,ny,v*r/max(1,w)),
-                                 *uv,flap=t if part==1 else 0,gill=1 if part==1 else 0))
+                                 *uv,flap=t if part==1 else 0,gill=1 if part==1 else 0,offset=offset))
             if i:
                 for j in range(int(seam),n+int(seam)): quad(prev[j-1],row[j-1],row[j],prev[j])
             prev=row
@@ -763,6 +772,9 @@ def special(k,verts,faces,point,quad,small):
                (-26,38,69),(0,40,71),(23,37,66),(45,30,56),
                (66,21,41),(81,12,26),(92,6,13),(98,0,0)]
         sweep([(x,9,0,r,w) for x,r,w in shell],20)
+        # A tapering tail emerges beneath the rear of the shell.
+        sweep([(65,20,0,7,8),(78,21,0,6,7),(91,20,0,4,5),
+               (103,17,0,2.5,3),(115,14,0,0,0)],8,4)
         # Fixed transverse rings preserve the hooked beak as the neck slopes down.
         head=[(-127,-2,-2,0),(-124,-10,3,10),(-120,-15,6,15),
               (-114,-20,8,19),(-105,-23,9,21),(-96,-21,10,20),
@@ -793,7 +805,8 @@ def special(k,verts,faces,point,quad,small):
                         a=j*pi/(2 if small else 4)
                         u,v=-side*sin(a),-cos(a)
                         row.append(point(x+w*u,y+w*(.28*v+.23*u*t),z*side,(.4*u,v,.22*side),
-                                         126+70*t,103+22*u,flap=t,gill=1 if limb[0][0]<0 else .5))
+                                         126+70*t,103+22*u,flap=t,gill=1 if limb[0][0]<0 else .5,
+                                         offset=(x-limb[0][0],y-limb[0][1],side*(z-limb[0][2]))))
                     if i:
                         for j in range(4 if small else 8): quad(prev[j-1],row[j-1],row[j],prev[j])
                     prev=row
@@ -845,6 +858,14 @@ def rgb565(c):
     c=(r<<16)|(g<<8)|b
     return ((c>>8)&0xf800)|((c>>5)&0x7e0)|((c>>3)&31)
 
+def tail_root(vertices):
+    # The second fin strip is the caudal fan. All rays start on the same plane.
+    roots={v[0] for v in vertices if 64<=v[6]<128 and v[7]==128}
+    if not roots:
+        return 0
+    assert len(roots)==1, roots
+    return roots.pop()
+
 def generate(path):
     with Path(path).open('w',encoding='ascii') as out:
         def array(typ,name,rows,scope='static '):
@@ -853,25 +874,32 @@ def generate(path):
             print('};',file=out)
         print('#include "fish/model.h"',file=out)
         array('int16_t','sine_table',[[str(round(sin(i*pi/512)*16384)) for i in range(1024)]],'')
+        def stretch_data(name,offsets):
+            if not any(any(row) for row in offsets): return '0'
+            assert all(-128<=v<=127 for row in offsets for v in row)
+            array('Stretch',name,[['{'+','.join(map(str,row))+'}'] for row in offsets])
+            return name
         entries=[]
         reduced=[]
         for k in range(13):
             motion={3:1,8:2,9:3,6:5,10:4,7:7,11:6}.get(k,0)
-            verts,faces,opaque=mesh(k)
+            offsets=[]
+            verts,faces,opaque=mesh(k,stretch=offsets)
             assert len(faces)<=2200 and len(verts)<=1200 and all(0<=a<=255 for row in verts for a in row[6:])
             for typ,prefix,items in [('Vertex','v',verts),('Face','f',faces)]:
                 array(typ,prefix+str(k),[['{'+','.join(map(str,row))+'}'] for row in items])
             array('uint16_t','tex'+str(k),([hex(rgb565(c)) for c in row] for row in atlas(k)))
-            entries.append(['{v%d,f%d,tex%d,%d,%d,%d,%d,%d,%d,%d}'%
-                            (k,k,k,len(verts),len(faces),opaque,*rates[k],motion)])
-            v,f,o=mesh(k,True)
+            entries.append(['{v%d,f%d,tex%d,%d,%d,%d,%d,%d,%d,%d,%d,%s}'%
+                            (k,k,k,len(verts),len(faces),opaque,*rates[k],motion,tail_root(verts),stretch_data('stretch'+str(k),offsets))])
+            offsets=[]
+            v,f,o=mesh(k,True,offsets)
             assert len(v)<=450 and len(f)<=850
             assert all(0<=a<=255 for row in v for a in row[6:])
             assert all(0<=idx<len(v) for tri in f for idx in tri)
             for typ,prefix,items in [('Vertex','sv',v),('Face','sf',f)]:
                 array(typ,prefix+str(k),[['{'+','.join(map(str,row))+'}'] for row in items])
-            reduced.append(['{sv%d,sf%d,tex%d,%d,%d,%d,%d,%d,%d,%d}'%
-                            (k,k,k,len(v),len(f),o,*rates[k],motion)])
+            reduced.append(['{sv%d,sf%d,tex%d,%d,%d,%d,%d,%d,%d,%d,%d,%s}'%
+                            (k,k,k,len(v),len(f),o,*rates[k],motion,tail_root(v),stretch_data('small_stretch'+str(k),offsets))])
         array('Fish','tank_models',reduced,'')
         data=(Path(__file__).resolve().parents[1]/'main/fish/catalog.dat').read_bytes()
         assert len(data)==5824*len(entries)

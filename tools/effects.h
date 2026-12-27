@@ -10,7 +10,7 @@ static struct {
     uint64_t start;
     uint32_t uid;
     int level,reward;
-} upgrades[SPECIES];
+} upgrades[TANK_CAPACITY];
 
 static bool purchase_visible(void) {
     return receipt.view!=0 && receipt.view==page && !receipt.waiting && now-receipt.start<PURCHASE_MS;
@@ -31,7 +31,7 @@ static void purchased(int quantity,bool unlock) {
 static void record_level(int i,int reward) {
     Pet *p=&g.pet[i];
     int slot=0;
-    for (int j=0;j<SPECIES;j++) {
+    for (int j=0;j<TANK_CAPACITY;j++) {
         if (upgrades[j].uid==p->uid || !upgrades[j].uid) { slot=j; break; }
         if (upgrades[j].start<upgrades[slot].start) slot=j;
     }
@@ -46,7 +46,7 @@ static void record_upgrades(void) {
 }
 static bool effects_active(void) {
     if (purchase_visible()) return true;
-    for (int i=0;i<SPECIES;i++)
+    for (int i=0;i<TANK_CAPACITY;i++)
         if (upgrades[i].uid && now-upgrades[i].start<UPGRADE_MS) return true;
     return false;
 }
@@ -148,9 +148,9 @@ static void draw_effects(void) {
         celebration(480,214,480,376,326,text,(float)(now-receipt.start)/PURCHASE_MS,mint,true);
     }
     // Resolve close neighbours before drawing their moving level labels.
-    POINT badges[SPECIES];
+    POINT badges[TANK_CAPACITY];
     int used=0;
-    for (int k=0;k<SPECIES;k++) {
+    for (int k=0;k<TANK_CAPACITY;k++) {
         if (!upgrades[k].uid || now-upgrades[k].start>=UPGRADE_MS) continue;
         int i=0;
         while (i<g.tank.count && g.pet[i].uid!=upgrades[k].uid) i++;

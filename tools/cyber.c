@@ -11,16 +11,23 @@
 #include "render/renderer.h"
 static Game g;
 static bool swapping, from_gallery;
-static int swipe_y, slide;
+static int swipe_y, slide, box_scroll, box_origin;
 static bool dragged;
+static uint32_t sale_uid;
+static struct {
+    uint64_t pressed;
+    int x,y;
+    uint32_t uid;
+    bool held;
+} box_drag;
 static uint32_t gallery_time;
 static Food food;
 static const WCHAR *species[] = {L"蓝吊鱼",   L"小丑鱼", L"黄吊鱼", L"水母", L"绿吊鱼",
                                  L"斑马异型", L"斗鱼",   L"飞角鱼", L"海龟", L"海马",
                                  L"金鱼",     L"狮子鱼", L"蝶鱼"};
-static const WCHAR *traits[] = {L"活泼", L"温和", L"胆小", L"好奇", L"独立"};
+static const WCHAR *traits[] = {L"活泼", L"温和", L"胆小", L"好奇", L"独立", L"贪吃", L"懒惰", L"亲人"};
 static const WCHAR *diet[] = {L"普通", L"营养", L"健康"};
-enum { TANK, GALLERY, SHOP, BOXPAGE, PAIR, PROFILE, MODEL, RENAME, BAIT };
+enum { TANK, GALLERY, SHOP, BOXPAGE, PAIR, PROFILE, MODEL, RENAME, BAIT, ARCADE, BOOK, FUSION };
 static int page, selected, angle, down, dx, base;
 enum { SHEET_H = 640, SHEET_MS = 300 };
 static int sheet_height, sheet_start, sheet_left, sheet_duration, pressed_button;
@@ -37,8 +44,10 @@ static float zoom_fraction(void) {
 }
 
 static struct {
-    int slot[2], drag, candidate, x, y, start_x, start_y, scroll, start_scroll;
+    int slot[3], drag, candidate, x, y, start_x, start_y, scroll, start_scroll;
     uint64_t pressed;
+    bool stored;
+    int other_scroll;
 } pairing;
 static bool menu = true, testing;
 static int64_t offset;
@@ -218,7 +227,7 @@ static void model_frame(int ms) {
         else if (!down || demo.consumed)
             angle = (angle + ms * 15) % 360000;
         demo.amount = 0;
-        render_fish(stage_species(), angle, (uint32_t)now + stage_offset, 256, gallery_band);
+        render_variant(stage_species(), angle, (uint32_t)now + stage_offset, 256, g.pet[selected].genes, gallery_band);
         return;
     }
     float u = (float)demo.fade / (returning ? RETURN_MS : FADE_MS);
@@ -255,7 +264,7 @@ static void model_frame(int ms) {
         .animation = (uint32_t)now + stage_offset, .clock = (uint32_t)now,
         .effort = (int)lroundf(min(158.f,58.f+speed*4)*blend), .lead = turn, .trail = turn, .bend = turn,
         .pitch = (int)(-12500.f*atan2f(vy,speed+2)*blend)};
-    render_swimmer(&pose, band);
+    swim_variant(&pose,g.pet[selected].genes, band);
 }
 
 enum { PREVIEW_MS = 500 };
@@ -281,9 +290,12 @@ static struct {
     uint64_t start;
     bool active, entering;
 } panel;
-static bool subpage(int p) { return p==SHOP || p==BAIT || p==PAIR; }
+static bool subpage(int p) { return p==SHOP || p==BAIT || p==PAIR || p==ARCADE || p==BOOK || p==FUSION; }
 
 static void show(int p) {
+    sale_uid=0;
+    box_drag.held=false;
+    if (p==BOXPAGE) { box_scroll=0; until=0; }
     panel.active=panel.previous && panel.source==page && g.tank.count &&
         ((page==GALLERY && subpage(p)) || (subpage(page) && p==GALLERY));
     if (panel.active) {
@@ -327,9 +339,10 @@ static void show(int p) {
     hide = now + 5000;
     count = 0;
     down = 0;
-    if (p == PAIR) {
-        pairing.slot[0]=pairing.slot[1]=pairing.drag=-1;
-        pairing.scroll=0;
+    if (p == PAIR || p==FUSION) {
+        pairing.slot[0]=pairing.slot[1]=pairing.slot[2]=pairing.drag=-1;
+        pairing.stored=false;
+        pairing.scroll=pairing.other_scroll=0;
         until=0;
     }
 }
@@ -358,7 +371,7 @@ static void update_zoom(int ms) {
     float z = zoom_fraction();
     int yaw = sine_mdeg(gallery_time * 30) * 22000 / 16384;
     angle = yaw + (int)(z * shortest_turn(return_angle - yaw));
-    render_fish(stage_species(), angle, (uint32_t)now + stage_offset, 256, gallery_band);
+    render_variant(stage_species(), angle, (uint32_t)now + stage_offset, 256, g.pet[selected].genes, gallery_band);
     transitioning = zoom_ms != (page == MODEL ? ZOOM_MS : 0);
 }
 static void start_preview(int destination) {
@@ -378,6 +391,13 @@ static void start_preview(int destination) {
 }
 
 // Render the aquarium without the subject. Only the separate live mesh travels.
+static void draw_tank(const Aquarium *a,const int *jaw) {
+    uint32_t variants[TANK_CAPACITY]={0};
+    for (int i=0;i<a->count;i++)
+        for (int k=0;k<g.tank.count;k++)
+            if (g.pet[k].uid==a->fish[i].uid) variants[i]=g.pet[k].genes;
+    tank_variants(a,jaw,variants,tank_band);
+}
 static void update_preview(int ms) {
     if (page == TANK) focus_pet();
     if (now-preview.start >= PREVIEW_MS) {
@@ -390,7 +410,7 @@ static void update_preview(int ms) {
     background.fish[selected] = background.fish[--background.count];
     memset(image,0,sizeof image);
     reset_damage();
-    render_desktop(&background,NULL,tank_band);
+    draw_tank(&background,NULL);
     const FishInstance *f = &g.tank.fish[selected];
     float t = (float)(now-preview.start)/PREVIEW_MS;
     float u = t*t*(3.f-2.f*t);
@@ -414,11 +434,15 @@ static void update_preview(int ms) {
     memset(preview_mesh,0,sizeof preview_mesh);
     reset_damage();
     render_target = preview_mesh;
-    render_swimmer(&pose,band);
+    swim_variant(&pose,g.pet[selected].genes,band);
     render_target = image;
 }
 #include "care.h"
 static void pair_hold(uint64_t tick);
+static void box_hold(uint64_t tick) {
+    if (box_drag.uid && !dragged && tick-box_drag.pressed>=HOLD_MS)
+        box_drag.held=true;
+}
 // Feeding, turns and fin motion share one clock. Paints and pointer messages
 // can arrive in bursts. Never advance a fish twice for the same elapsed time.
 enum { TANK_STEP_MS=16 };
@@ -439,9 +463,11 @@ static void frame(HWND w) {
     now = GetTickCount64();
     int ms = (int)min(100ULL, now - last);
     last = now;
-    if (page==PAIR && down) pair_hold(now);
+    if ((page==PAIR || page==FUSION) && down) pair_hold(now);
+    if (page==BOXPAGE && down) box_hold(now);
     bool dirty = advance_world((int64_t)time(NULL) + offset);
     care_tick();
+    dirty |= interact();
     int x = 0, y = 0;
     if (GetForegroundWindow() == w && page == TANK) {
         x = ((GetKeyState(VK_RIGHT) < 0) - (GetKeyState(VK_LEFT) < 0)) * 30000;
@@ -465,7 +491,7 @@ static void frame(HWND w) {
     } else if (page == TANK) {
         if (now >= hide)
             menu = false;
-        render_desktop(&g.tank,food.jaw,tank_band);
+        draw_tank(&g.tank,food.jaw);
     } else if (stage_page(page) || sheet_visible()) {
         gallery_time = (gallery_time + ms) % 12000;
         if (!down) advance_slide(ms);
@@ -479,12 +505,12 @@ static void frame(HWND w) {
                 memset(preview_mesh,0,sizeof preview_mesh);
                 reset_damage();
                 render_target=preview_mesh;
-                render_fish(kind,yaw,tick,256,gallery_band);
+                render_variant(kind,yaw,tick,256,page==SHOP?0:g.pet[other].genes,gallery_band);
                 render_target=image;
                 memset(image,0,sizeof image);
                 reset_damage();
             }
-            render_fish(stage_species(),yaw,tick,256,gallery_band);
+            render_variant(stage_species(),yaw,tick,256,page==SHOP?0:g.pet[selected].genes,gallery_band);
         }
     } else if (page == MODEL) {
         model_frame(ms);
@@ -611,9 +637,10 @@ static void pedestal(int shift) {
 static void shop(void) {
     int owned[SPECIES]={0}, unlocked=0;
     for (int i=0;i<g.tank.count+g.stored;i++)
-        if (++owned[g.pet[i].species]==1) unlocked++;
-    int free_slots=SPECIES-g.tank.count-!!g.hatch;
-    bool known=owned[product]>0;
+        owned[g.pet[i].species]++;
+    for (int i=0;i<SPECIES;i++) unlocked+=species_unlocked(&g,i);
+    int free_slots=TANK_CAPACITY-g.tank.count-!!g.hatch;
+    bool known=species_unlocked(&g,product);
     rect(0,0,960,640,RGB(7,16,27),0);
     pedestal(slide);
     label(40,16,260,52,title,white,false,L"水族商店");
@@ -667,9 +694,13 @@ static void gallery_info(void) {
     Pet *p = g.pet + selected;
     Experience xp = experience(p);
     label(36,14,300,52,title,white,false,L"我的宠物");
-    button(816, 24, 124, 4, L"商店", false);
-    button(816, 94, 124, 5, L"繁殖", false);
-    button(816, 164, 124, 17, L"鱼饵", false);
+    button(816, 20, 124, 4, L"商店", false);
+    button(816, 84, 124, 5, L"繁殖", false);
+    button(816, 148, 124, 43, L"合成", false);
+    button(816, 212, 124, 17, L"鱼饵", false);
+    button(816, 276, 124, 31, L"小游戏", false);
+    button(816, 340, 124, 40, L"图鉴", false);
+    if (g.journal.bank>=BANK_UNIT) rect(922,346,10,10,RGB(255,205,104),10);
     label(320,17,320,46,normal,mint,true,L"%02d   /   %02d", selected+1,g.tank.count);
     label(42,409,415,48,title,white,false,L"%ls",name(p));
     label(42,458,431,33,small,muted,false,L"#%04u  ·  %ls  ·  %ls  ·  %d天%d小时",
@@ -691,7 +722,9 @@ static void gallery_info(void) {
         rect(x,y+42,190,7,navy,7);
         if(val[j]) rect(x,y+42,val[j]*190/100,7,mint,7);
     }
-    if (p->health==1)
+    if (p->uid==g.journal.newborn && p->health>1)
+        label(36,573,888,40,small,mint,true,L"刚刚孵化    ·    亲代 #%04u / #%04u    ·    图鉴内查看族谱",p->parents[0],p->parents[1]);
+    else if (p->health==1)
         label(36,573,888,40,small,RGB(255,204,134),true,L"休眠中   ·   剩余 %d 小时 %d 分钟   ·   回鱼缸双击它，用 1 份健康鱼饵唤醒",
               (SLEEP_LIMIT-p->slept)/3600,(SLEEP_LIMIT-p->slept)/60%60);
     else label(36,573,888,40,small,muted,true,
@@ -699,9 +732,27 @@ static void gallery_info(void) {
                            : L"上滑查看资料    ·    下滑返回    ·    双击观赏");
 }
 #include "breeding.h"
+#include "journal.h"
+#include "fusion.h"
 static void draw_page(void) {
     count = 0;
     SetBkMode(screen, TRANSPARENT);
+    if (page==FUSION) { draw_fusion(); return; }
+    if (page==BOOK) { book_page(); return; }
+    if (page==ARCADE) {
+        rect(0,0,960,640,RGB(7,16,27),0);
+        rect(204,144,552,352,RGB(34,75,90),28);
+        rect(206,146,548,348,RGB(13,32,48),26);
+        rect(423,204,114,64,mint,48);
+        rect(440,232,30,8,navy,4);
+        rect(451,221,8,30,navy,4);
+        rect(493,238,11,11,navy,11);
+        rect(509,222,11,11,navy,11);
+        label(220,298,520,52,title,white,true,L"小游戏");
+        label(220,360,520,38,normal,mint,true,L"暂未开放");
+        label(220,429,520,35,small,muted,true,L"轻点或下滑返回展示台");
+        return;
+    }
     if (page == BAIT) {
         bait_options();
         return;
@@ -726,7 +777,7 @@ static void draw_page(void) {
                                        .biHeight = -2*HEIGHT,
                                        .biPlanes = 1,
                                        .biBitCount = 32}};
-        StretchDIBits(screen, 0, 0, 960, 640, 0, 0, 2*WIDTH, 2*HEIGHT, tank_image, &bi, DIB_RGB_COLORS,
+        StretchDIBits(screen, 0, 0, 960, 640, 0, 0, 2*WIDTH, 2*HEIGHT, water_frame(), &bi, DIB_RGB_COLORS,
                       SRCCOPY);
         for (int k = 0; k < FOOD_BATCHES; k++)
             for (int i = 0; i < GRAINS; i++) {
@@ -760,7 +811,17 @@ static void draw_page(void) {
             }
         }
         aquarium_marks();
+        ripple();
+        int child=pet_by_id(g.journal.newborn);
+        if (child>=0 && !preview.active) {
+            Pet *baby=&g.pet[child];
+            WCHAR message[80];
+            swprintf(message,80,L"%ls孵化了   ·   体色 %ls    鳍色 %ls",species[baby->species],
+                     tones[gene(baby->genes,BODY)],tones[gene(baby->genes,FIN)]);
+            button(212,135+(int)(3*sinf((float)(now%3000)*.0020944f)),536,41,message,true);
+        }
         if (!g.tank.count) {
+            button(373,360,214,40,L"图鉴",false);
             label(220,218,520,50,normal,muted,true,g.hatch?L"正在等待幼鱼孵化":L"鱼缸里还没有宠物");
             button(g.stored?258:373,290,214,4,L"水族商店",true);
             if (g.stored) button(488,290,214,28,L"收纳箱",false);
@@ -769,9 +830,9 @@ static void draw_page(void) {
         if (menu) {
             label(32, 16, 350, 46, title, white, false, L"CyberFish");
             label(32, 60, 620, 32, small, muted, false,
-                  L"方向键移动视角   ·   双击投喂   ·   点击宠物预览");
+                  L"方向键移动视角   ·   双击投喂   ·   长按空白吸引宠物");
             if (testing) label(770,12,180,46,normal,mint,true,L"%d 金币",g.coins);
-            else label(650, 17, 290, 44, normal, mint, true, L"%d / 13 只     %d 金币", g.tank.count,
+            else label(650, 17, 290, 44, normal, mint, true, L"%d / %d 只     %d 金币", g.tank.count, TANK_CAPACITY,
                   g.coins);
             if (!g.drops) label(32, 561, 900, 36, small, muted, false, L"当前 %ls鱼饵    ·    普通 × %d    营养 × %d    健康 × %d",
                   diet[g.meal], g.stock[0], g.stock[1], g.stock[2]);
@@ -781,8 +842,9 @@ static void draw_page(void) {
         const WCHAR *head[] = {L"",         L"我的宠物", L"水族商店", L"收纳箱",
                                L"繁殖中心", L"宠物资料", L"",         L"修改昵称"};
         label(38, 24, 400, 54, title, white, false, L"%ls", head[page]);
-        label(page == PROFILE ? 690 : 520, 24, 250, 54, normal, mint, true, L"%d 金币", g.coins);
-        if (page == PAIR) label(762,24,170,54,small,muted,true,L"上区下滑返回");
+        if (page!=BOXPAGE || !box_drag.held)
+            label(page == PROFILE ? 690 : 520, 24, 250, 54, normal, mint, true, L"%d 金币", g.coins);
+        if (page == PAIR || page == BOXPAGE) label(762,24,170,54,small,muted,true,L"上区下滑返回");
         else if (page != PROFILE)
             button(794, 24, 130, 1, L"返回", false);
         if (page == PROFILE) {
@@ -812,10 +874,11 @@ static void draw_page(void) {
                 if (data[j])
                     rect(x, y + 50, data[j] * 386 / 100, 9, mint, 8);
             }
-            label(44, 435, 890, 40, small, muted, false,
+            feature_row(p->genes,44,413,287);
+            label(44, 462, 890, 40, small, muted, false,
                   L"亲代编号   %u / %u      繁殖冷却   %d 分钟", p->parents[0], p->parents[1],
                   (int)(max(0LL, p->cooldown - g.stamp) + 59) / 60);
-            int actions=3+!!g.stored;
+            int actions=4+!!g.stored;
             int action_width=(850-(actions-1)*14)/actions;
             int step = action_width + 14;
             button(44, 515, action_width, 9, L"收纳", false);
@@ -823,6 +886,7 @@ static void draw_page(void) {
                 button(44 + step, 515, action_width, 12, L"交换宠物", false);
             button(44 + (g.stored ? 2 : 1) * step, 515, action_width, 10, L"改名", false);
             button(44+(2+!!g.stored)*step,515,action_width,25,xp.required?L"金币升级":L"已满级",xp.required && p->health>1);
+            button(44+(actions-1)*step,515,action_width,45,L"售卖",false);
             label(0, 591, 960, 38, small, muted, true, L"下拉返回展示台");
         } else if (page == RENAME) {
             label(44, 136, 880, 50, normal, muted, false, L"键入新名称，回车确认，留空恢复品种名");
@@ -830,22 +894,8 @@ static void draw_page(void) {
             button(44, 365, 200, 11, L"确认", true);
         } else if (page == PAIR) {
             draw_pairing();
-        } else {
-            int n = g.stored;
-            label(38, 92, 680, 40, small, muted, false, L"%ls",
-                  swapping ? L"选择一只收纳中的宠物，与当前宠物交换。"
-                           : L"点击放回鱼缸，收纳期间停止成长和消耗。");
-            if (n && g.tank.count) button(750, 88, 174, 6, swapping ? L"单独放回鱼缸" : L"交换宠物", false);
-            for (int i = 0; i < n; i++) {
-                int j = g.tank.count + i;
-                WCHAR line[70];
-                swprintf(line, 70, L"#%u  %.8ls  Lv.%d", g.pet[j].uid, name(g.pet + j),
-                             level(g.pet + j));
-                button(38 + (i % 3) * 300, 151 + i / 3 * 72, 282, 100 + i, line,
-                       false);
-            }
-            if (!n)
-                label(38, 224, 880, 80, title, muted, true, L"收纳箱为空");
+        } else if (page==BOXPAGE) {
+            draw_box();
         }
     }
 }
@@ -877,9 +927,10 @@ static void draw_zoom(void) {
     fade_gallery_info(opacity);
 }
 static void test_controls(void) {
-    enum { W=232, GAP=12, X=(960-2*W-GAP)/2 };
-    button(X,8,W,50,L"测试   F8  +1 天",false);
-    button(X+W+GAP,8,W,30,L"获取金币",false);
+    enum { W=176, GAP=12, X=(960-3*W-2*GAP)/2 };
+    button(X,8,W,50,L"F8  +1 天",false);
+    button(X+W+GAP,8,W,51,L"+1 小时",false);
+    button(X+2*(W+GAP),8,W,30,L"获取金币",false);
 }
 static void draw_preview(void) {
     int target = page;
@@ -951,11 +1002,12 @@ static void draw(void) {
     if (page == MODEL) return;
     if (testing && page == TANK)
         test_controls();
-    if (upgrade_open || memory_index>=0) { care_window(); return; }
+    if (sale_uid || upgrade_open || memory_index>=0) { care_window(); return; }
     if (effects_active()) draw_effects();
-    if (now < until) {
-        rect(237, 105, 486, 52, RGB(23, 64, 72), 18);
-        label(237, 105, 486, 52, small, white, true, L"%ls", note);
+    if (now < until && !box_drag.held) {
+        int message_y=(page==BOXPAGE || page==PROFILE)?25:105;
+        rect(237,message_y,486,52,RGB(23,64,72),18);
+        label(237,message_y,486,52,small,white,true,L"%ls",note);
     }
 }
 // Keep the outgoing frame intact while the destination continues to animate.
@@ -985,7 +1037,7 @@ static void panel_frame(HDC dst,HDC live,HDC previous,int elapsed) {
         }
     }
 }
-static void next_day(void) {
+static void advance_test_time(int seconds) {
     now = GetTickCount64();
     if (!testing) {
         notice("请打开 CyberFishTest.exe 使用 F8");
@@ -995,15 +1047,60 @@ static void next_day(void) {
     int64_t start = real + offset;
     if (start < g.stamp)
         start = g.stamp;
-    offset = start + DAY - real;
-    advance_world(start + DAY);
-    if (!g.tank.count) notice("已推进 1 天，鱼缸目前为空");
-    else swprintf(note, 96, L"已推进 1 天   ·   首只宠物 %d 天   ·   %d 金币",
-             (int)(g.pet[0].age / DAY), g.coins);
+    offset = start + seconds - real;
+    advance_world(start + seconds);
+    const WCHAR *step=seconds==DAY?L"1 天":L"1 小时";
+    if (!g.tank.count) swprintf(note,96,L"已推进 %ls，鱼缸目前为空",step);
+    else swprintf(note,96,L"已推进 %ls  ·  首只宠物 %d 天 %d 小时  ·  %d 金币",
+                  step,(int)(g.pet[0].age/DAY),(int)(g.pet[0].age/3600%24),g.coins);
     until = now + 2600;
     save();
 }
+static void offer_sale(uint32_t uid) {
+    if (sale_index(&g,uid)<0) return;
+    sale_uid=uid;
+    count=0;
+    until=0;
+}
 static void action(int id) {
+    if (sale_uid) {
+        uint32_t uid=sale_uid;
+        sale_uid=0;
+        count=0;
+        if (id!=46) return;
+        const char *error=sell_pet(&g,uid);
+        if (error) { notice(error); return; }
+        if (page==PROFILE) show(GALLERY);
+        else scroll_box(box_scroll);
+        swprintf(note,96,L"已售出 #%04u    ·    +%d 金币",uid,SALE_PRICE);
+        until=now+2600;
+        save();
+        return;
+    }
+    if (page==PROFILE && id==45) {
+        offer_sale(g.pet[selected].uid);
+        return;
+    }
+    if (page==FUSION && (id==47 || id==48)) {
+        if (pairing.stored!=(id==48)) {
+            pairing.stored=id==48;
+            int previous=pairing.scroll;
+            scroll_cards(pairing.other_scroll);
+            pairing.other_scroll=previous;
+        }
+        return;
+    }
+    if (page==FUSION && id==44) {
+        const char *error=fuse_pets(&g,pairing.slot);
+        if (error) notice(error);
+        else {
+            selected=g.tank.count-1;
+            show(GALLERY);
+            notice("合成成功   ·   新宠物已入缸");
+            save();
+        }
+        return;
+    }
     if (page==TANK && id==30 && testing) {
         if (g.coins>INT_MAX-TEST_GOLD-10000) { notice("金币已满"); return; }
         g.coins+=TEST_GOLD;
@@ -1045,14 +1142,14 @@ static void action(int id) {
         }
         return;
     }
-    if (id == 50) {
-        next_day();
+    if (id == 50 || id == 51) {
+        advance_test_time(id==50?DAY:3600);
         return;
     }
     const char *err = NULL;
     if (id == 1) {
         if (!g.tank.count) show(TANK);
-        else if (page == MODEL || page == SHOP || page == PAIR || page == BAIT)
+        else if (page == MODEL || subpage(page))
             show(GALLERY);
         else if (page == RENAME || page == BOXPAGE)
             show(PROFILE);
@@ -1094,6 +1191,22 @@ static void action(int id) {
         swapping = !swapping;
         return;
     }
+    if (page==BOOK) { book_action(id); return; }
+    if (id==40 && (page==GALLERY || page==TANK)) {
+        section=CATALOG;
+        leaf=g.tank.count?g.pet[selected].species:0;
+        show(BOOK);
+        return;
+    }
+    if (id==41 && page==TANK) {
+        int child=pet_by_id(g.journal.newborn);
+        g.journal.newborn=0;
+        if (child>=0) { selected=child; start_preview(GALLERY); }
+        save();
+        return;
+    }
+    if (page==GALLERY && id==43) { show(FUSION); return; }
+    if (page==GALLERY && id==31) { show(ARCADE); return; }
     if (page == GALLERY && (id == 4 || id == 5 || id == 17)) {
         if (id == 17) bait=g.meal;
         show(id == 4 ? SHOP : id == 5 ? PAIR : BAIT);
@@ -1190,11 +1303,22 @@ static void click(int x, int y) {
     pressed_button=button_at(x,y);
     dx=x;
     swipe_y=y;
-    if (page==PAIR) {
+    if (page==BOXPAGE) {
+        box_origin=box_scroll;
+        box_drag.pressed=GetTickCount64();
+        box_drag.x=x;
+        box_drag.y=y;
+        box_drag.held=false;
+        int i=pressed_button-100;
+        box_drag.uid=i>=0 && i<g.stored?g.pet[g.tank.count+i].uid:0;
+        down=1;
+        return;
+    }
+    if (page==PAIR || page==FUSION) {
         pair_press(x,y);
         return;
     }
-    if (stage_page(page) || page==PROFILE) {
+    if (stage_page(page) || page==PROFILE || page==ARCADE || page==BOOK) {
         down=1;
         drag_origin=slide;
         slide_left=0;
@@ -1218,6 +1342,10 @@ static void click(int x, int y) {
     int i=fish_at(x,y);
     tap.pressed=i<0 ? 0 : g.pet[i].uid;
     tap.drop=drop_at(x,y);
+    touch.start=touch.last_move=GetTickCount64();
+    touch.held=false;
+    touch.fright=0;
+    touch.x=x; touch.y=y;
     down=1;
 }
 static HFONT font(int h, int bold) {
@@ -1281,9 +1409,9 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (down) return 0;
-        if (upgrade_open) {
+        if (sale_uid || upgrade_open) {
             int id=button_at(x,y);
-            if (id==26 || id==27) action(id);
+            if (id==26 || id==27 || id==46) action(id);
             frame(w);
             return 0;
         }
@@ -1301,13 +1429,42 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         UpdateWindow(w);
         return 0;
     case WM_MOUSEWHEEL:
-        if (!panel.active && page==PAIR && !down) {
+        if (sale_uid) return 0;
+        if (page==BOXPAGE && !down) {
+            scroll_box(box_scroll-GET_WHEEL_DELTA_WPARAM(wp)*ROW_H/WHEEL_DELTA);
+            InvalidateRect(w,NULL,FALSE);
+            return 0;
+        }
+        if (!panel.active && (page==PAIR || page==FUSION) && !down) {
             scroll_cards(pairing.scroll-GET_WHEEL_DELTA_WPARAM(wp)*ROW_H/WHEEL_DELTA);
             InvalidateRect(w,NULL,FALSE);
         }
         return 0;
     case WM_MOUSEMOVE:
-        if (page==PAIR && down) {
+        if (page==BOXPAGE && down) {
+            box_hold(GetTickCount64());
+            box_drag.x=x;
+            box_drag.y=y;
+            if (box_drag.held) {
+                InvalidateRect(w,NULL,FALSE);
+                return 0;
+            }
+            int dy=y-swipe_y;
+            if (abs(x-dx)>=10 || abs(dy)>=10) dragged=true;
+            if (dragged && swipe_y>=BOX_TOP) {
+                scroll_box(box_origin-dy);
+                InvalidateRect(w,NULL,FALSE);
+            }
+            return 0;
+        }
+        if (page==TANK && down && !tap.pressed && tap.drop<0) {
+            uint64_t tick=GetTickCount64();
+            int delta=abs(x-touch.x)+abs(y-touch.y);
+            if (delta>12 && (uint64_t)delta>(tick-touch.last_move+1)*2) touch.fright=tick+450;
+            touch.x=x; touch.y=y; touch.last_move=tick;
+            if (tick<touch.fright) attract(-1);
+        }
+        if ((page==PAIR || page==FUSION) && down) {
             pair_move(x,y);
             InvalidateRect(w,NULL,FALSE);
             return 0;
@@ -1326,13 +1483,48 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             angle = ((base + (x - dx) * 375) % 360000 + 360000) % 360000;
         return 0;
     case WM_LBUTTONUP:
+        if (page==BOXPAGE && down) {
+            box_hold(GetTickCount64());
+            bool held=box_drag.held;
+            box_drag.held=false;
+            int dy=y-swipe_y;
+            down=0;
+            if (GetCapture()==w) ReleaseCapture();
+            if (held) {
+                if (sale_target(x,y)) offer_sale(box_drag.uid);
+            } else if (dy>=64 && dy>abs(x-dx) && (swipe_y<BOX_TOP || box_origin==0))
+                action(1);
+            else if (!dragged && abs(dy)<10 && abs(x-dx)<10 &&
+                     pressed_button && button_at(x,y)==pressed_button)
+                action(pressed_button);
+            frame(w);
+            return 0;
+        }
+        if (page==BOOK && down) {
+            down=0;
+            if (GetCapture()==w) ReleaseCapture();
+            int sx=x-dx,sy=y-swipe_y;
+            if (sy>=64 && sy>abs(sx)) action(1);
+            else if (abs(sx)>=64 && abs(sx)>abs(sy)) turn_leaf(sx<0?1:-1);
+            else if (!dragged && pressed_button && pressed_button==button_at(x,y)) book_action(pressed_button);
+            frame(w);
+            return 0;
+        }
+        if (page==ARCADE && down) {
+            down=0;
+            if (GetCapture()==w) ReleaseCapture();
+            if ((!dragged && abs(x-dx)<10 && abs(y-swipe_y)<10) ||
+                (y-swipe_y>=64 && y-swipe_y>abs(x-dx))) action(1);
+            frame(w);
+            return 0;
+        }
         if (page==TANK && down) {
             tank_release(x,y);
             if (GetCapture()==w) ReleaseCapture();
             frame(w);
             return 0;
         }
-        if (page==PAIR && down) {
+        if ((page==PAIR || page==FUSION) && down) {
             pair_release(x,y);
             if (GetCapture()==w) ReleaseCapture();
             frame(w);
@@ -1396,7 +1588,8 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_CAPTURECHANGED:
     case WM_CANCELMODE:
-        if (page==PAIR) pairing.drag=-1;
+        box_drag.held=false;
+        if (page==PAIR || page==FUSION) pairing.drag=-1;
         if (down && stage_page(page)) settle_slide();
         if (down && sheet_visible() && !sheet_left) settle_sheet(page);
         down = 0;
@@ -1416,8 +1609,13 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_KEYDOWN:
         if (panel.active || memory_index>=0) return 0;
-        if (upgrade_open) {
+        if (sale_uid || upgrade_open) {
             if (wp==VK_ESCAPE) { action(26); frame(w); }
+            return 0;
+        }
+        if (page==BOOK && (wp==VK_LEFT || wp==VK_RIGHT) && !down) {
+            turn_leaf(wp==VK_LEFT?-1:1);
+            frame(w);
             return 0;
         }
         if (!preview.active && !sheet_left && stage_page(page) && (wp == VK_LEFT || wp == VK_RIGHT) && !down && !(lp & (1L << 30))) {
@@ -1432,7 +1630,7 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 action(1);
         }
         if (wp == VK_F8 && !(lp & (1L << 30))) {
-            next_day();
+            advance_test_time(DAY);
             frame(w);
             UpdateWindow(w);
         }

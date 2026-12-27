@@ -22,15 +22,15 @@ int main(int argc,char **argv) {
     game_new(&g,1800000000);
     Food food={0};
     srand(seed);
-    g.coins=2000;
+    g.coins=5000;
     g.stock[0]=3000;
     int served=0;
-    while (g.tank.count<SPECIES) assert(!buy(&g,g.tank.count));
+    while (g.tank.count<TANK_CAPACITY) assert(!buy(&g,g.tank.count%SPECIES));
     Aquarium *a=&g.tank;
-    int types[SPECIES];
-    for (int i=0;i<SPECIES;i++) types[i]=kind<0?i:kind;
-    assert(aquarium_stock(a,seed,types,SPECIES));
-    for (int i=0;i<SPECIES;i++) {
+    int types[TANK_CAPACITY];
+    for (int i=0;i<TANK_CAPACITY;i++) types[i]=kind<0?i%SPECIES:kind;
+    assert(aquarium_stock(a,seed,types,TANK_CAPACITY));
+    for (int i=0;i<TANK_CAPACITY;i++) {
         g.pet[i].species=types[i];
         g.pet[i].age=14*DAY;
         if (feeding) refresh_pet(&g,i);
@@ -46,7 +46,7 @@ int main(int argc,char **argv) {
         Aquarium last=*a;
         if (feeding && frames%250==0) {
             // Simulate appetite to keep the whole school actively feeding.
-            for (int i=0;i<SPECIES;i++) g.pet[i].full/=2;
+            for (int i=0;i<TANK_CAPACITY;i++) g.pet[i].full/=2;
             int x=40+rand()%(TANK_W-80);
             int y=40+rand()%(TANK_H-80);
             assert(feed(&g,&food,x,y,0));
@@ -62,7 +62,7 @@ int main(int argc,char **argv) {
         total+=dt;
         if (dt>worst) worst=dt;
         if (dt>16) late++;
-        for (int i=0;i<SPECIES;i++) {
+        for (int i=0;i<TANK_CAPACITY;i++) {
             FishInstance *f=a->fish+i,*p=last.fish+i;
             assert(f->x>=f->margin_x*UNIT && f->x<=(TANK_W-f->margin_x)*UNIT);
             assert(f->y>=f->margin_y*UNIT && f->y<=(TANK_H-f->margin_y)*UNIT);
@@ -77,7 +77,7 @@ int main(int argc,char **argv) {
     }
     if (feeding) {
         int swallowed=0;
-        for (int i=0;i<SPECIES;i++) swallowed+=(int)(g.pet[i].xp/5);
+        for (int i=0;i<TANK_CAPACITY;i++) swallowed+=(int)(g.pet[i].xp/5);
         assert(swallowed<=served*GRAINS && g.stock[0]==3000-served);
         printf("served %d swallowed %d of %d grains\n",served,swallowed,served*GRAINS);
     }

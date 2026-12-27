@@ -38,13 +38,14 @@ int main(int argc,char **argv) {
         show(GALLERY);
         frame(w);
         paint_once(w);
-        const int pages[]={SHOP,PAIR,BAIT};
-        for (int i=0;i<3;i++) round_trip(w,pages[i]);
+        const int pages[]={SHOP,PAIR,FUSION,BAIT,BOOK,ARCADE};
+        const int n=(int)(sizeof pages/sizeof pages[0]);
+        for (int i=0;i<n;i++) round_trip(w,pages[i]);
         DWORD warm=GetGuiResources(process,GR_GDIOBJECTS);
         ULONGLONG begin=GetTickCount64();
         int runs=0;
         do {
-            round_trip(w,pages[runs%3]);
+            round_trip(w,pages[runs%n]);
             runs++;
             assert(GetGuiResources(process,GR_GDIOBJECTS)==warm);
             if (cycle && seconds) Sleep(150);
