@@ -1,5 +1,14 @@
 #define LAB_TEST
 #include "fishlab.c"
+static void capture_lab(const char *path) {
+#ifdef CAPTURE_FRAMES
+    FILE *f=fopen(path,"wb");
+    assert(f && fwrite(pixels,4,W*H,f)==W*H);
+    fclose(f);
+#else
+    (void)path;
+#endif
+}
 static void click(HWND w,int x,int y) {
     SendMessageW(w,WM_LBUTTONDOWN,0,MAKELPARAM(x,y));
     SendMessageW(w,WM_LBUTTONUP,0,MAKELPARAM(x,y));
@@ -177,9 +186,7 @@ int main(void) {
     assert(w);
     SendMessageW(w,WM_SIZE,0,MAKELPARAM(W,H));
     draw(800);
-    FILE *f=fopen("build-host/lab-preview.bgra","wb");
-    assert(f && fwrite(pixels,4,W*H,f)==W*H);
-    fclose(f);
+    capture_lab("build-host/lab-preview.bgra");
     click(w,735,220); click(w,930,333); click(w,1030,504);
     assert(genes()==(4|(2<<3)|(3<<12)));
     click(w,50,630);
@@ -213,24 +220,18 @@ int main(void) {
     choose(FIN+7);
     choose(TAIL+3);
     draw(800);
-    f=fopen("build-host/lab-jelly.bgra","wb");
-    assert(f && fwrite(pixels,4,W*H,f)==W*H);
-    fclose(f);
+    capture_lab("build-host/lab-jelly.bgra");
     choose(KIND+5);
     choose(BODY+2);
     choose(FIN+1);
     draw(800);
-    f=fopen("build-host/lab-tail.bgra","wb");
-    assert(f && fwrite(pixels,4,W*H,f)==W*H);
-    fclose(f);
+    capture_lab("build-host/lab-tail.bgra");
     for (int k=8;k<=9;k++) {
         choose(KIND+k);
         choose(BODY+0);
         choose(FIN+5);
         draw(800);
-        f=fopen(k==8?"build-host/lab-turtle.bgra":"build-host/lab-horse.bgra","wb");
-        assert(f && fwrite(pixels,4,W*H,f)==W*H);
-        fclose(f);
+        capture_lab(k==8?"build-host/lab-turtle.bgra":"build-host/lab-horse.bgra");
     }
     DestroyWindow(w);
     cleanup();

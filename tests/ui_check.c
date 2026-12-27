@@ -2,10 +2,15 @@
 #include <assert.h>
 static void capture(const char *path, void *pixels) {
     GdiFlush();
+#ifdef CAPTURE_FRAMES
     FILE *f = fopen(path, "wb");
     assert(f);
     assert(fwrite(pixels, 4, 960 * 640, f) == 960 * 640);
     fclose(f);
+#else
+    (void)path;
+    (void)pixels;
+#endif
 }
 static void drag_card(HWND w,int x,int y,int end_x,int end_y) {
     SendMessageW(w,WM_LBUTTONDOWN,0,MAKELPARAM(x,y));
@@ -518,6 +523,8 @@ int main(void) {
     render_fish(0,0,500,256,gallery_band);
     draw();
     capture("build-host/gallery.bgra", pixels);
+    static DWORD gallery_top[320][960];
+    memcpy(gallery_top,pixels,sizeof gallery_top);
     assert(count == 6);
     action(15);
     assert(page == PROFILE);
@@ -527,14 +534,7 @@ int main(void) {
     assert(count == 0);
     // The upper half of the gallery stays intact while details slide over it.
     GdiFlush();
-    FILE *gallery = fopen("build-host/gallery.bgra", "rb");
-    assert(gallery);
-    DWORD row[960];
-    for (int y=0;y<320;y++) {
-        assert(fread(row,sizeof row,1,gallery)==1);
-        assert(!memcmp(row,(DWORD *)pixels+y*960,sizeof row));
-    }
-    fclose(gallery);
+    assert(!memcmp(gallery_top,pixels,sizeof gallery_top));
     capture("build-host/profile-mid.bgra", pixels);
     update_sheet(SHEET_MS);
     draw();

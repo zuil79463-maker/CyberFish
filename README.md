@@ -66,7 +66,7 @@ Windows 养成版基于 ShowFish 6f34f71。电脑版鱼缸以 960 × 640 分辨�
 
 ## 构建
 
-安装 Python 3、MinGW GCC。在项目根目录运行 `powershell -ExecutionPolicy Bypass -File tools\cyber.ps1`。脚本生成模型、编译 Windows 模拟器，运行界面、养成、渲染和游动测试。可通过 -Python 和 -Compiler 指定路径。原展示程序与 ESP32 固件见 [ShowFish 说明](SHOWFISH.md)，固件未包含 Windows 养成功能。
+安装 Python 3、MinGW GCC。在项目根目录运行 `powershell -ExecutionPolicy Bypass -File tools\cyber.ps1`。脚本生成模型、编译 Windows 模拟器，运行界面、养成、渲染和游动测试。可通过 -Python 和 -Compiler 指定路径。FishLab 使用同样的命令运行 `tools\fishlab.ps1`。默认构建仅输出应用程序，测试存档和中间文件使用独立临时目录。需要以下长时间测试或原始截图时，在构建命令末尾追加 `-KeepArtifacts`，保留测试程序、模型源码和截图。原展示程序与 ESP32 固件见 [ShowFish 说明](SHOWFISH.md)，固件未包含 Windows 养成功能。
 
 商店中左右滑动或使用箭头浏览全部品种。拥有的品种显示彩色模型，包括开局赠送、购买、孵化和已收纳的宠物。未拥有的品种显示动态剪影。
 
